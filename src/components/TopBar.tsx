@@ -1,0 +1,88 @@
+import { Button } from 'glisse';
+import { FlaskConical, Plus } from 'lucide-react';
+
+export type AppScreen = 'dashboard' | 'add' | 'ocr' | 'ai' | 'detail';
+
+interface TopBarProps {
+  currentScreen: AppScreen;
+  titleText?: string;
+  onNavigateDashboard: () => void;
+  onNavigateAdd: () => void;
+}
+
+function getDefaultTitle(screen: AppScreen): string {
+  switch (screen) {
+    case 'dashboard':
+      return 'داشبورد آزمایش‌های من';
+    case 'add':
+      return 'افزودن نتیجه آزمایش';
+    case 'ocr':
+      return 'استخراج هوشمند متن';
+    case 'ai':
+      return 'تحلیل پزشکی آزمایش';
+    case 'detail':
+      return 'گزارش کامل تحلیل';
+  }
+}
+
+export function TopBar({
+  currentScreen,
+  titleText,
+  onNavigateDashboard,
+  onNavigateAdd,
+}: TopBarProps) {
+  const activeTitle = titleText || getDefaultTitle(currentScreen);
+
+  return (
+    <header className="no-print sticky top-0 z-30 rounded-t-[26px] lg:rounded-tr-none border-b border-white/65 bg-white/45 px-4 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_1px_0_rgba(15,23,42,0.05)] sm:px-6 lg:px-7">
+      <div className="flex h-16 items-center justify-between gap-6">
+        {/* Mobile/Tablet Brand Mark + Desktop Unified Window Title */}
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={onNavigateDashboard}
+            className="flex min-h-[44px] shrink-0 items-center gap-2.5 rounded-xl px-1 text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 lg:hidden"
+          >
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-700 text-white shadow-[0_4px_12px_rgba(15,118,110,0.3)]">
+              <FlaskConical className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <span>لب‌پاک</span>
+          </button>
+
+          <h2 className="hidden truncate text-base font-bold text-slate-900 lg:block">
+            {activeTitle}
+          </h2>
+        </div>
+
+        {/* Center Nav Link on Mobile/Tablet */}
+        <nav className="hidden md:flex lg:hidden items-center gap-6 text-sm font-medium text-slate-700">
+          <button
+            type="button"
+            onClick={onNavigateDashboard}
+            className={`min-h-[44px] whitespace-nowrap shrink-0 px-1 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded ${
+              currentScreen === 'dashboard'
+                ? 'text-teal-800 font-semibold underline underline-offset-8 decoration-2'
+                : ''
+            }`}
+          >
+            داشبورد آزمایش‌ها
+          </button>
+        </nav>
+
+        {/* Single Primary Action */}
+        <div className="flex items-center shrink-0">
+          {currentScreen !== 'add' && (
+            <Button
+              variant="filled"
+              icon={<Plus className="h-4 w-4" aria-hidden="true" />}
+              onClick={onNavigateAdd}
+              className="whitespace-nowrap shrink-0 text-sm"
+            >
+              افزودن آزمایش
+            </Button>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

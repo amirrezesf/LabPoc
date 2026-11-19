@@ -1,0 +1,454 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Input, Menu, type MenuEntry } from 'glisse';
+import { GlassCard } from './GlassCard';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  Check,
+  ChevronDown,
+  FileCheck2,
+  FileText,
+  ImagePlus,
+  Loader2,
+  Tag,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { LAB_CATEGORIES, type TestCategory } from '../types/lab';
+import { toPersianDigits } from '../utils/formatters';
+import { generateSampleLabReportFiles } from '../utils/sampleReportGenerator';
+
+interface SelectedImage {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
+
+interface AddLabResultScreenProps {
+  onCancel: () => void;
+  onJobCreated: (jobId: string) => void;
+}
+
+const TITLE_SUGGESTIONS = [
+  'آزمایش بابا',
+  'آزمایش مامان',
+  'چک‌آپ خودم',
+  'آزمایش پدربزرگ',
+];
+
+export function AddLabResultScreen({
+  onCancel,
+  onJobCreated,
+}: AddLabResultScreenProps) {
+  const [title, setTitle] = useState('');
+  const [category, setCategory] = useState<TestCategory>(LAB_CATEGORIES[0]);
+  const [images, setImages] = useState<SelectedImage[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [generatingSample, setGeneratingSample] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const imagesRef = useRef<SelectedImage[]>([]);
+  imagesRef.current = images;
+
+  useEffect(() => {
+    return () => {
+      for (const img of imagesRef.current) {
+        URL.revokeObjectURL(img.previewUrl);
+      }
+    };
+  }, []);
+
+  const categoryMenuItems: MenuEntry[] = useMemo(
+    () =>
+      LAB_CATEGORIES.map((cat) => ({
+        label: cat,
+        icon:
+          category === cat ? (
+            <Check className="h-4 w-4 text-teal-700" />
+          ) : undefined,
+        onSelect: () => setCategory(cat),
+      })),
+    [category]
+  );
+
+  const appendFiles = (fileList: FileList | File[]) => {
+    setErrorMsg(null);
+    const validFiles = Array.from(fileList).filter((f) =>
+      f.type.startsWith('image/')
+    );
+    if (validFiles.length === 0) {
+      setErrorMsg('لطفاً فقط فایل تصویری (JPG, PNG, WEBP) انتخاب کنید.');
+      return;
+    }
+
+    const nextItems: SelectedImage[] = validFiles.map((file) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+    }));
+    setImages((prev) => [...prev, ...nextItems].slice(0, 20));
+  };
+
+  const removeImage = (id: string) => {
+    setImages((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const moveImage = (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= images.length) return;
+    setImages((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(targetIdx, 0, item);
+      return copy;
+    });
+  };
+
+  const handleLoadSampleReport = async () => {
+    try {
+      setGeneratingSample(true);
+      setErrorMsg(null);
+      const sampleFiles = await generateSampleLabReportFiles();
+      if (!title.trim()) {
+        setTitle('آزمایش بابا — چکاپ نمونه');
+      }
+      appendFiles(sampleFiles);
+    } catch {
+      setErrorMsg('امکان آماده‌سازی تصویر نمونه وجود نداشت.');
+    } finally {
+      setGeneratingSample(false);
+    }
+  };
+
+  const canSubmit = title.trim().length > 0 && images.length > 0 && !submitting;
+
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('title', title.trim());
+      formData.append('category', category);
+      for (const item of images) {
+        formData.append('images', item.file, item.file.name);
+      }
+
+      const response = await fetch('/api/jobs/', {
+        method: 'POST',
+        body: formData,
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'خطا در ارسال تصاویر به سرور');
+      }
+
+      onJobCreated(data.job_id);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'ارسال تصاویر با خطا مواجه شد.'
+      );
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section className="px-4 py-6 pb-16 sm:px-6 lg:px-7">
+      {/* Screen Header */}
+      <div className="flex items-center justify-between border-b border-white/65 pb-5">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
+            افزودن نتیجه آزمایش
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            عنوان و دسته‌بندی را مشخص کنید و تصاویر صفحات برگه آزمایش را بارگذاری نمایید.
+          </p>
+        </div>
+
+        <Button variant="glass" onClick={onCancel}>
+          انصراف
+        </Button>
+      </div>
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="mt-6 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800"
+        >
+          {errorMsg}
+        </div>
+      )}
+
+      <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-12">
+        {/* Right Column (Glisse Form & Uploader Cards) */}
+        <div className="space-y-6 lg:col-span-5">
+          <GlassCard className="relative z-30 rounded-2xl p-5 sm:p-6">
+            <label
+              htmlFor="lab-title-input"
+              className="block text-sm font-semibold text-slate-900"
+            >
+              عنوان آزمایش
+            </label>
+            <div className="mt-2.5">
+              <Input
+                id="lab-title-input"
+                type="text"
+                value={title}
+                onValueChange={setTitle}
+                icon={<FileText className="h-4 w-4" aria-hidden="true" />}
+                placeholder="مثلاً: آزمایش بابا — آبان ۱۴۰۳"
+              />
+            </div>
+
+            <div className="mt-3 flex flex-wrap gap-2">
+              {TITLE_SUGGESTIONS.map((suggestion) => (
+                <Button
+                  key={suggestion}
+                  variant="glass"
+                  onClick={() => setTitle(suggestion)}
+                  className="!min-h-[34px] !px-3 !py-1 !text-xs !font-medium"
+                >
+                  {suggestion}
+                </Button>
+              ))}
+            </div>
+
+            {/* Glisse Category Dropdown */}
+            <div className="mt-6 border-t border-slate-900/10 pt-5">
+              <span className="block text-sm font-semibold text-slate-900">
+                دسته‌بندی آزمایش
+              </span>
+              <p className="mt-0.5 text-xs text-slate-500">
+                دسته مرتبط با این برگه آزمایش را از منو انتخاب کنید.
+              </p>
+
+              <div className="lab-glass-card relative z-50 mt-3 flex items-center justify-between gap-3 rounded-2xl px-3.5 py-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <Tag className="h-4 w-4 text-teal-700" aria-hidden="true" />
+                  <span>{category}</span>
+                </div>
+                <Menu
+                  aria-label="انتخاب دسته‌بندی آزمایش"
+                  icon={<ChevronDown className="h-4 w-4" />}
+                  align="start"
+                  items={categoryMenuItems}
+                />
+              </div>
+            </div>
+          </GlassCard>
+
+          {/* Image Picker Card */}
+          <GlassCard className="relative z-10 rounded-2xl p-5 sm:p-6">
+            <h2 className="text-sm font-semibold text-slate-900">
+              انتخاب تصاویر برگه آزمایش
+            </h2>
+            <p className="mt-1 text-xs text-slate-500">
+              در نور مناسب و بدون لرزش از صفحات برگه آزمایش عکس بگیرید.
+            </p>
+
+            {/* Hidden File Inputs */}
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={(e) => {
+                if (e.target.files) appendFiles(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <input
+              ref={galleryInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => {
+                if (e.target.files) appendFiles(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <Button
+                variant="glass"
+                icon={<Camera className="h-4 w-4" aria-hidden="true" />}
+                onClick={() => cameraInputRef.current?.click()}
+                className="w-full justify-center"
+              >
+                دوربین
+              </Button>
+
+              <Button
+                variant="glass"
+                icon={<ImagePlus className="h-4 w-4" aria-hidden="true" />}
+                onClick={() => galleryInputRef.current?.click()}
+                className="w-full justify-center"
+              >
+                انتخاب از گالری
+              </Button>
+            </div>
+
+            {/* Desktop Drag & Drop */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragActive(false);
+                if (e.dataTransfer.files) appendFiles(e.dataTransfer.files);
+              }}
+              onClick={() => galleryInputRef.current?.click()}
+              className={`mt-4 flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center transition-colors ${
+                dragActive
+                  ? 'border-teal-600 bg-teal-50/60'
+                  : 'lab-glass-well border-slate-400/40 hover:border-teal-600/60 hover:bg-white/60'
+              }`}
+            >
+              <Upload className="h-6 w-6 text-slate-400" aria-hidden="true" />
+              <p className="mt-2 text-xs font-medium text-slate-700">
+                تصاویر را اینجا بکشید یا برای انتخاب کلیک کنید
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500">
+                پشتیبانی از چند صفحه هم‌زمان (تا ۲۰ صفحه)
+              </p>
+            </div>
+
+            <div className="mt-4 border-t border-slate-900/10 pt-4">
+              <Button
+                variant="glass"
+                tint="#0f766e"
+                disabled={generatingSample}
+                icon={
+                  generatingSample ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <FileCheck2 className="h-4 w-4" aria-hidden="true" />
+                  )
+                }
+                onClick={handleLoadSampleReport}
+                className="w-full justify-center !text-xs"
+              >
+                بارگذاری برگه آزمایش نمونه برای تست OCR
+              </Button>
+            </div>
+          </GlassCard>
+        </div>
+
+        {/* Left Column (Pages Preview & Reorder Card) */}
+        <GlassCard className="relative z-10 flex flex-col justify-between rounded-2xl p-5 sm:p-6 lg:col-span-7">
+          <div>
+            <div className="flex items-center justify-between border-b border-slate-900/10 pb-3">
+              <h2 className="text-sm font-semibold text-slate-900">
+                پیش‌نمایش و ترتیب صفحات
+              </h2>
+              <span className="text-xs font-medium text-slate-500 tabular-nums">
+                {toPersianDigits(images.length)} صفحه انتخاب‌شده
+              </span>
+            </div>
+
+            {images.length === 0 ? (
+              <div className="flex min-h-[280px] flex-col items-center justify-center text-center text-slate-400">
+                <ImagePlus className="h-10 w-10 stroke-[1.5]" aria-hidden="true" />
+                <p className="mt-3 text-sm font-medium text-slate-600">
+                  هنوز تصویری اضافه نشده است
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  پس از انتخاب، ترتیب صفحات را می‌توانید اینجا تنظیم کنید.
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3">
+                {images.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="lab-glass-well flex flex-col overflow-hidden rounded-xl"
+                  >
+                    <div className="relative aspect-[3/4] w-full overflow-hidden bg-slate-100/70">
+                      <img
+                        src={item.previewUrl}
+                        alt={`صفحه ${toPersianDigits(idx + 1)}`}
+                        className="h-full w-full object-cover"
+                      />
+                      <span className="absolute top-2 right-2 rounded-lg bg-slate-900/75 px-2 py-0.5 text-xs font-semibold text-white backdrop-blur-md tabular-nums">
+                        صفحه {toPersianDigits(idx + 1)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1 border-t border-white/65 p-1.5">
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="glass"
+                          disabled={idx === 0}
+                          onClick={() => moveImage(idx, -1)}
+                          title="انتقال به صفحه قبل"
+                          aria-label="انتقال به صفحه قبل"
+                          icon={<ArrowRight className="h-4 w-4" />}
+                          className="!h-9 !w-9 !min-h-0"
+                        />
+                        <Button
+                          variant="glass"
+                          disabled={idx === images.length - 1}
+                          onClick={() => moveImage(idx, 1)}
+                          title="انتقال به صفحه بعد"
+                          aria-label="انتقال به صفحه بعد"
+                          icon={<ArrowLeft className="h-4 w-4" />}
+                          className="!h-9 !w-9 !min-h-0"
+                        />
+                      </div>
+
+                      <Button
+                        variant="glass"
+                        destructive
+                        onClick={() => removeImage(item.id)}
+                        title="حذف صفحه"
+                        aria-label="حذف صفحه"
+                        icon={<Trash2 className="h-4 w-4" />}
+                        className="!h-9 !w-9 !min-h-0"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Primary Action */}
+          <div className="mt-6 border-t border-slate-900/10 pt-5">
+            <Button
+              variant="filled"
+              disabled={!canSubmit}
+              onClick={handleSubmit}
+              icon={
+                submitting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+                )
+              }
+              className="w-full justify-center"
+            >
+              {submitting ? 'در حال بارگذاری تصاویر...' : 'مرحله بعد و استخراج متن'}
+            </Button>
+          </div>
+        </GlassCard>
+      </div>
+    </section>
+  );
+}

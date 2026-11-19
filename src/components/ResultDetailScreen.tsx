@@ -1,0 +1,453 @@
+import { useMemo, useState } from 'react';
+import {
+  Button,
+  Menu,
+  type MenuEntry,
+  SegmentedControl,
+} from 'glisse';
+import { GlassCard } from './GlassCard';
+import { ScoreRing } from './ScoreRing';
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  MoreHorizontal,
+  Printer,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import type { AnalysisJob } from '../types/lab';
+import {
+  formatShamsiDate,
+  formatShamsiTime,
+  getFactorStatusStyle,
+  getHealthStyle,
+  toPersianDigits,
+} from '../utils/formatters';
+
+interface ResultDetailScreenProps {
+  job: AnalysisJob;
+  onBack: () => void;
+  onRetry: (jobId: string) => void;
+  onDelete: (jobId: string) => Promise<void>;
+}
+
+type FactorFilter = 'all' | 'abnormal' | 'normal';
+
+export function ResultDetailScreen({
+  job,
+  onBack,
+  onRetry,
+  onDelete,
+}: ResultDetailScreenProps) {
+  const [expandedIndex, setExpandedIndex] = useState<number | null>(0);
+  const [factorFilter, setFactorFilter] = useState<FactorFilter>('all');
+  const [showOcrText, setShowOcrText] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const ai = job.ai_result;
+  const rating = ai?.health_rating;
+  const healthStyle = getHealthStyle(rating?.label);
+
+  const factors = ai?.factors ?? [];
+  const abnormalCount = useMemo(
+    () =>
+      factors.filter((f) => f.status === 'بالا' || f.status === 'پایین').length,
+    [factors]
+  );
+
+  const filteredFactors = useMemo(() => {
+    if (factorFilter === 'all') return factors;
+    if (factorFilter === 'abnormal') {
+      return factors.filter((f) => f.status === 'بالا' || f.status === 'پایین');
+    }
+    return factors.filter((f) => f.status === 'نرمال');
+  }, [factors, factorFilter]);
+
+  const tagEntries = Object.entries(ai?.tags ?? {});
+
+  const actionMenuItems: MenuEntry[] = useMemo(
+    () => [
+      {
+        label: 'تحلیل مجدد آزمایش',
+        icon: <RotateCcw className="h-4 w-4" />,
+        onSelect: () => onRetry(job.id),
+      },
+      {
+        label: 'خروجی PDF / چاپ',
+        icon: <Printer className="h-4 w-4" />,
+        onSelect: () => window.print(),
+      },
+      'separator',
+      {
+        label: 'حذف پرونده آزمایش',
+        icon: <Trash2 className="h-4 w-4" />,
+        destructive: true,
+        onSelect: () => setConfirmDeleteOpen(true),
+      },
+    ],
+    [job.id, onRetry]
+  );
+
+  const handleConfirmDelete = async () => {
+    setDeleting(true);
+    try {
+      await onDelete(job.id);
+    } finally {
+      setDeleting(false);
+      setConfirmDeleteOpen(false);
+    }
+  };
+
+  return (
+    <section className="px-4 py-6 pb-16 sm:px-6 lg:px-7">
+      {/* Top Action & Breadcrumb Row */}
+      <div className="no-print relative z-40 mb-5 flex flex-wrap items-center justify-between gap-3">
+        <Button
+          variant="glass"
+          icon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+          onClick={onBack}
+        >
+          بازگشت به داشبورد
+        </Button>
+
+        <div className="relative z-50 flex items-center gap-2.5">
+          <Button
+            variant="glass"
+            icon={<Printer className="h-4 w-4" aria-hidden="true" />}
+            onClick={() => window.print()}
+          >
+            خروجی PDF
+          </Button>
+
+          <Menu
+            aria-label="گزینه‌های پرونده آزمایش"
+            icon={<MoreHorizontal className="h-4 w-4" />}
+            align="start"
+            items={actionMenuItems}
+          />
+        </div>
+      </div>
+
+      {ai ? (
+        <div className="relative z-0 grid grid-cols-1 gap-6 xl:grid-cols-12">
+          {/* Right Sticky macOS Inspector Column */}
+          <aside className="space-y-5 xl:col-span-4">
+            <GlassCard className="rounded-2xl p-6 xl:sticky xl:top-22">
+              <div className="border-b border-slate-900/10 pb-5">
+                <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
+                  {job.title}
+                </h1>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                  <span className="font-semibold text-teal-800">{job.category}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatShamsiDate(job.created_at)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    ساعت {formatShamsiTime(job.created_at)}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-xs font-medium text-slate-600">
+                  {ai.test_type || 'آزمایش پزشکی'} · {toPersianDigits(job.page_count)} صفحه
+                </p>
+              </div>
+
+              {/* Overall Score Gauge */}
+              {rating && (
+                <div className="mt-5 flex flex-col items-center text-center">
+                  <ScoreRing
+                    score={rating.score}
+                    label={rating.label}
+                    size="lg"
+                  />
+
+                  <div
+                    className={`mt-4 inline-flex items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-bold ${healthStyle.bgClass} ${healthStyle.borderClass} ${healthStyle.textClass}`}
+                  >
+                    <span>{healthStyle.symbol}</span>
+                    <span>وضعیت کلی: {rating.label}</span>
+                  </div>
+
+                  <p className="mt-3.5 text-sm leading-relaxed text-slate-700">
+                    {rating.reasoning}
+                  </p>
+
+                  {typeof job.dart_health_score === 'number' && (
+                    <div className="mt-4 flex w-full items-center justify-between border-t border-slate-900/10 pt-3 text-xs text-slate-600">
+                      <span>شاخص بالینی استاندارد</span>
+                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                        {toPersianDigits(job.dart_health_score)} / ۵
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Organ / System Tags inside Inspector */}
+              {tagEntries.length > 0 && (
+                <div className="mt-6 border-t border-slate-900/10 pt-5">
+                  <h2 className="text-xs font-semibold text-slate-500">
+                    ارزیابی بخش‌های بدن
+                  </h2>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5">
+                    {tagEntries.map(([category, label]) => {
+                      const tagStyle = getHealthStyle(label);
+                      return (
+                        <div
+                          key={category}
+                          className="lab-glass-well flex flex-col justify-between rounded-xl p-3"
+                        >
+                          <span className="text-[11px] font-medium text-slate-600">
+                            {category}
+                          </span>
+                          <span
+                            className={`mt-1.5 text-xs font-bold ${tagStyle.textClass}`}
+                          >
+                            {tagStyle.symbol} {label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </GlassCard>
+          </aside>
+
+          {/* Left Main Workspace Column */}
+          <div className="space-y-6 xl:col-span-8">
+            {/* AI Summary & Possible Reasons */}
+            <GlassCard className="rounded-2xl p-6">
+              <h2 className="text-xs font-semibold text-slate-500">
+                خلاصه تحلیل هوشمند
+              </h2>
+              <p className="mt-2.5 text-base leading-relaxed text-slate-800">
+                {ai.summary_fa}
+              </p>
+
+              {ai.possible_reasons.length > 0 && (
+                <div className="mt-5 border-t border-slate-900/10 pt-4">
+                  <h3 className="text-xs font-semibold text-slate-500">
+                    دلایل رایج تجویز این آزمایش
+                  </h3>
+                  <ul className="mt-2.5 space-y-1.5 text-sm text-slate-700">
+                    {ai.possible_reasons.map((reason, idx) => (
+                      <li key={idx} className="flex items-start gap-2">
+                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-teal-600" />
+                        <span>{reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </GlassCard>
+
+            {/* Factors List */}
+            <GlassCard className="rounded-2xl p-6">
+              <div className="flex flex-col gap-4 border-b border-slate-900/10 pb-5 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    فهرست فاکتورهای آزمایش
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                    {toPersianDigits(factors.length)} فاکتور بررسی‌شده ·{' '}
+                    {toPersianDigits(abnormalCount)} مورد خارج از محدوده مرجع
+                  </p>
+                </div>
+
+                <div dir="ltr" className="no-print self-start">
+                  <SegmentedControl
+                    aria-label="فیلتر فاکتورها"
+                    value={factorFilter}
+                    onValueChange={(v) => setFactorFilter(v as FactorFilter)}
+                    style={
+                      {
+                        '--lg-tab-width': '104px',
+                        '--lg-tab-height': '36px',
+                      } as React.CSSProperties
+                    }
+                    items={[
+                      { value: 'normal', label: 'نرمال' },
+                      {
+                        value: 'abnormal',
+                        label: `غیرنرمال (${toPersianDigits(abnormalCount)})`,
+                      },
+                      {
+                        value: 'all',
+                        label: `همه (${toPersianDigits(factors.length)})`,
+                      },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4 divide-y divide-slate-900/10">
+                {filteredFactors.length === 0 ? (
+                  <p className="py-8 text-center text-sm text-slate-500">
+                    موردی در این دسته‌بندی وجود ندارد.
+                  </p>
+                ) : (
+                  filteredFactors.map((factor, idx) => {
+                    const fStyle = getFactorStatusStyle(factor.status);
+                    const isExpanded = expandedIndex === idx;
+
+                    return (
+                      <div key={`${factor.name}-${idx}`} className="py-2">
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedIndex(isExpanded ? null : idx)
+                          }
+                          className="flex min-h-[56px] w-full flex-wrap items-center justify-between gap-4 rounded-xl px-3 py-3 text-right transition-colors hover:bg-white/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                dir="auto"
+                                className="text-sm font-bold text-slate-900"
+                              >
+                                {factor.name}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold ${fStyle.bgClass} ${fStyle.textClass}`}
+                              >
+                                <span>{fStyle.symbol}</span>
+                                <span>{factor.status}</span>
+                              </span>
+                            </div>
+
+                            <div className="mt-1 text-xs text-slate-600">
+                              <span>محدوده مرجع: </span>
+                              <span
+                                dir="ltr"
+                                className="inline-block font-mono text-slate-700 tabular-nums"
+                              >
+                                {factor.reference_range || '—'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-4 shrink-0">
+                            <div dir="ltr" className="text-left">
+                              <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                                {factor.value}
+                              </span>
+                              {factor.unit && (
+                                <span className="ml-1.5 font-mono text-xs text-slate-500">
+                                  {factor.unit}
+                                </span>
+                              )}
+                            </div>
+
+                            <span className="no-print text-slate-400">
+                              {isExpanded ? (
+                                <ChevronUp className="h-5 w-5" />
+                              ) : (
+                                <ChevronDown className="h-5 w-5" />
+                              )}
+                            </span>
+                          </div>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="lab-glass-well mx-3 mb-2 rounded-xl px-4 py-3 text-sm leading-relaxed text-slate-700">
+                            {factor.explanation_fa}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </GlassCard>
+
+            {/* Raw OCR Inspection Accordion */}
+            {job.ocr_text && (
+              <GlassCard className="no-print overflow-hidden rounded-2xl">
+                <button
+                  type="button"
+                  onClick={() => setShowOcrText((prev) => !prev)}
+                  className="flex min-h-[52px] w-full items-center justify-between rounded-2xl px-6 py-4 text-sm font-semibold text-slate-700 transition-colors hover:bg-white/45"
+                >
+                  <span className="flex items-center gap-2">
+                    <FileText
+                      className="h-4 w-4 text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <span>مشاهده متن خام استخراج‌شده (OCR)</span>
+                  </span>
+                  {showOcrText ? (
+                    <ChevronUp className="h-4 w-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-slate-400" />
+                  )}
+                </button>
+
+                {showOcrText && (
+                  <pre
+                    dir="auto"
+                    className="max-h-96 overflow-auto border-t border-white/65 bg-white/45 p-6 font-mono text-xs leading-relaxed text-slate-700 whitespace-pre-wrap"
+                  >
+                    {job.ocr_text}
+                  </pre>
+                )}
+              </GlassCard>
+            )}
+
+            <p className="text-center text-xs text-slate-600">
+              توضیحات ارائه‌شده جنبه آگاهی‌بخشی برای بیمار دارد و جایگزین معاینه و تشخیص قطعی پزشک معالج نیست.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <GlassCard className="mt-6 rounded-2xl p-8 text-center">
+          <p className="text-sm text-slate-600">
+            نتیجه تحلیل هنوز آماده نیست یا با خطا مواجه شده است.
+          </p>
+        </GlassCard>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {confirmDeleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-modal-title"
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-4 backdrop-blur-md"
+        >
+          <GlassCard className="w-full max-w-md rounded-2xl p-6">
+            <h2
+              id="delete-modal-title"
+              className="text-lg font-bold text-slate-900"
+            >
+              حذف پرونده آزمایش؟
+            </h2>
+            <p className="mt-2 text-sm text-slate-600">
+              آیا از حذف «{job.title}» و تمام تصاویر مرتبط با آن مطمئن هستید؟ این عملیات قابل بازگشت نیست.
+            </p>
+            <div className="mt-6 flex items-center justify-end gap-3">
+              <Button
+                variant="glass"
+                disabled={deleting}
+                onClick={() => setConfirmDeleteOpen(false)}
+              >
+                انصراف
+              </Button>
+              <Button
+                variant="filled"
+                destructive
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+              >
+                {deleting ? 'در حال حذف...' : 'بله، حذف شود'}
+              </Button>
+            </div>
+          </GlassCard>
+        </div>
+      )}
+    </section>
+  );
+}
