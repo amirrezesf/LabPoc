@@ -135,7 +135,7 @@ export function ResultDetailScreen({
         <div className="relative z-0 grid grid-cols-1 gap-6 xl:grid-cols-12">
           {/* Right Sticky macOS Inspector Column */}
           <aside className="space-y-5 xl:col-span-4">
-            <GlassCard className="rounded-2xl p-6 xl:sticky xl:top-22">
+            <GlassCard className="rounded-2xl p-6 xl:sticky xl:top-6">
               <div className="border-b border-slate-900/10 pb-5">
                 <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
                   {job.title}
@@ -397,7 +397,7 @@ export function ResultDetailScreen({
               </GlassCard>
             )}
 
-            <p className="text-center text-xs text-slate-600">
+            <p className="text-center text-xs font-medium text-slate-700">
               توضیحات ارائه‌شده جنبه آگاهی‌بخشی برای بیمار دارد و جایگزین معاینه و تشخیص قطعی پزشک معالج نیست.
             </p>
           </div>

@@ -10,10 +10,10 @@ import { GlassCard } from './GlassCard';
 import { ScoreRing } from './ScoreRing';
 import type { FilterMode } from './MacSidebar';
 import {
-  ArrowLeft,
   Check,
   ChevronDown,
   ChevronLeft,
+  Clock,
   FileText,
   Filter,
   Plus,
@@ -38,6 +38,7 @@ interface DashboardScreenProps {
   onCategoryChange: (category: TestCategory | 'all') => void;
   onFilterModeChange: (mode: FilterMode) => void;
   onAddNew: () => void;
+  onOpenQueue: () => void;
   onSelectJob: (job: AnalysisJob) => void;
 }
 
@@ -49,19 +50,31 @@ export function DashboardScreen({
   onCategoryChange,
   onFilterModeChange,
   onAddNew,
+  onOpenQueue,
   onSelectJob,
 }: DashboardScreenProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [imgError, setImgError] = useState(false);
 
-  const categoryCounts = useMemo(() => {
+  const { categoryCounts, activeQueueCount, failedCount } = useMemo(() => {
     const counts: Record<string, number> = {};
+    let active = 0;
+    let failed = 0;
     for (const job of jobs) {
       if (job.category) {
         counts[job.category] = (counts[job.category] || 0) + 1;
       }
+      if (job.status === 'pending' || job.status === 'processing') {
+        active += 1;
+      } else if (job.status === 'failed') {
+        failed += 1;
+      }
     }
-    return counts;
+    return {
+      categoryCounts: counts,
+      activeQueueCount: active,
+      failedCount: failed,
+    };
   }, [jobs]);
 
   const categoryMenuItems: MenuEntry[] = useMemo(() => {
@@ -116,13 +129,6 @@ export function DashboardScreen({
     });
   }, [jobs, searchQuery, filterMode, selectedCategory]);
 
-  const spotlightJob = useMemo(() => {
-    if (selectedCategory !== 'all' || filterMode !== 'all' || searchQuery.trim()) {
-      return null;
-    }
-    return jobs.find((j) => j.status === 'done' && j.ai_result) ?? null;
-  }, [jobs, selectedCategory, filterMode, searchQuery]);
-
   if (loading) {
     return (
       <div className="px-4 py-8 sm:px-6 lg:px-7">
@@ -130,11 +136,11 @@ export function DashboardScreen({
           {[1, 2, 3, 4].map((item) => (
             <GlassCard
               key={item}
-              className="h-44 animate-pulse rounded-2xl p-5"
+              className="h-40 animate-pulse rounded-2xl p-6"
             >
               <div className="h-5 w-2/3 rounded bg-slate-900/10" />
               <div className="mt-3 h-4 w-1/2 rounded bg-slate-900/5" />
-              <div className="mt-10 h-4 w-1/3 rounded bg-slate-900/5" />
+              <div className="mt-8 h-4 w-1/3 rounded bg-slate-900/5" />
             </GlassCard>
           ))}
         </div>
@@ -182,34 +188,22 @@ export function DashboardScreen({
     );
   }
 
-  const spotlightStyle = getHealthStyle(
-    spotlightJob?.ai_result?.health_rating?.label
-  );
-  const spotlightAbnormal =
-    spotlightJob?.ai_result?.factors.filter(
-      (f) => f.status === 'بالا' || f.status === 'پایین'
-    ).length ?? 0;
-
   return (
-    <section className="px-4 py-6 pb-12 sm:px-6 lg:px-7">
+    <section className="px-4 py-6 pb-14 sm:px-6 lg:px-7">
       {/* Toolbar Controls Row (highest z-index for Menu dropdown) */}
       <div className="relative z-40 flex flex-col gap-3 border-b border-white/60 pb-5 xl:flex-row xl:items-center xl:justify-between">
-        <div className="lg:hidden">
-          <h1 className="text-xl font-bold text-slate-900">
-            داشبورد آزمایش‌های من
+        <div>
+          <h1 className="text-lg font-bold text-slate-900 lg:hidden">
+            همه آزمایش‌ها
           </h1>
-          <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
-            {toPersianDigits(jobs.length)} پرونده آزمایش ثبت‌شده
-          </p>
-        </div>
-
-        <div className="hidden lg:block text-xs font-medium text-slate-600 tabular-nums">
-          نمایش {toPersianDigits(filteredJobs.length)} از {toPersianDigits(jobs.length)} پرونده آزمایش
-          {selectedCategory !== 'all' ? ` · ${selectedCategory}` : ''}
+          <div className="text-xs font-medium text-slate-600 tabular-nums">
+            {toPersianDigits(filteredJobs.length)} از {toPersianDigits(jobs.length)} پرونده
+            {selectedCategory !== 'all' ? ` · ${selectedCategory}` : ''}
+          </div>
         </div>
 
         <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
-          <div className="w-full sm:w-60">
+          <div className="w-full sm:w-56">
             <SearchField
               aria-label="جستجو در عنوان یا نوع آزمایش"
               placeholder="جستجو در آزمایش‌ها..."
@@ -218,21 +212,32 @@ export function DashboardScreen({
             />
           </div>
 
-          {/* Glisse Category Dropdown (z-50 inside z-40, strictly above grid) */}
-          <div className="lab-glass-card relative z-50 flex h-[44px] items-center justify-between gap-2 rounded-2xl pr-3.5 pl-1">
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-800 whitespace-nowrap">
-              <Filter className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
-              <span>
-                {selectedCategory === 'all' ? 'همه دسته‌ها' : selectedCategory}
+          {/* Glisse Category Dropdown (entire box triggers Menu, z-50 inside z-40) */}
+          <Menu
+            aria-label="انتخاب دسته‌بندی آزمایش"
+            className="lab-category-menu relative z-50 w-full sm:w-auto"
+            align="start"
+            icon={
+              <span className="flex w-full items-center justify-between gap-3 px-3.5 text-xs font-medium text-slate-800 whitespace-nowrap">
+                <span className="flex items-center gap-2">
+                  <Filter
+                    className="h-3.5 w-3.5 shrink-0 text-teal-700"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {selectedCategory === 'all'
+                      ? 'همه دسته‌ها'
+                      : selectedCategory}
+                  </span>
+                </span>
+                <ChevronDown
+                  className="h-4 w-4 shrink-0 text-slate-500"
+                  aria-hidden="true"
+                />
               </span>
-            </div>
-            <Menu
-              aria-label="انتخاب دسته‌بندی آزمایش"
-              icon={<ChevronDown className="h-4 w-4" />}
-              align="start"
-              items={categoryMenuItems}
-            />
-          </div>
+            }
+            items={categoryMenuItems}
+          />
 
           {/* Glisse SegmentedControl */}
           <div dir="ltr" className="shrink-0 self-start sm:self-auto">
@@ -242,7 +247,7 @@ export function DashboardScreen({
               onValueChange={(v) => onFilterModeChange(v as FilterMode)}
               style={
                 {
-                  '--lg-tab-width': '88px',
+                  '--lg-tab-width': '84px',
                   '--lg-tab-height': '36px',
                 } as React.CSSProperties
               }
@@ -256,69 +261,36 @@ export function DashboardScreen({
         </div>
       </div>
 
-      {/* Featured Latest Report Spotlight (macOS Health Summary Banner) */}
-      {spotlightJob && spotlightJob.ai_result && (
-        <GlassCard className="relative z-0 mt-6 rounded-2xl p-5 sm:p-6">
-          <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
-            <div className="flex items-center gap-4 sm:gap-5">
-              <ScoreRing
-                score={spotlightJob.ai_result.health_rating.score}
-                label={spotlightJob.ai_result.health_rating.label}
-                size="md"
+      {/* Compact Live Queue Strip (only shown when tests are processing or failed) */}
+      {(activeQueueCount > 0 || failedCount > 0) && (
+        <GlassCard interactive className="relative z-0 mt-5 rounded-2xl">
+          <button
+            type="button"
+            onClick={onOpenQueue}
+            className="flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-right text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+          >
+            <span className="flex items-center gap-2.5 font-semibold text-slate-800">
+              <Clock
+                className={`h-4 w-4 shrink-0 ${
+                  activeQueueCount > 0 ? 'text-teal-700' : 'text-rose-600'
+                }`}
+                aria-hidden="true"
               />
-
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                  <span className="font-semibold text-teal-800">
-                    آخرین آزمایش بررسی‌شده
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{spotlightJob.category}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{formatShamsiDate(spotlightJob.created_at)}</span>
-                </div>
-
-                <h2 className="mt-1 text-lg font-bold text-slate-900 sm:text-xl">
-                  {spotlightJob.title}
-                </h2>
-
-                <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-700 line-clamp-2">
-                  {spotlightJob.ai_result.summary_fa}
-                </p>
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs">
-                  <span className={`font-semibold ${spotlightStyle.textClass}`}>
-                    {spotlightStyle.symbol} وضعیت:{' '}
-                    {spotlightJob.ai_result.health_rating.label}
-                  </span>
-                  <span aria-hidden="true" className="text-slate-400">
-                    ·
-                  </span>
-                  <span className="text-slate-600 tabular-nums">
-                    {toPersianDigits(spotlightJob.ai_result.factors.length)} فاکتور
-                    {spotlightAbnormal > 0
-                      ? ` (${toPersianDigits(spotlightAbnormal)} مورد خارج از محدوده)`
-                      : ' (همه نرمال)'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="shrink-0">
-              <Button
-                variant="glass"
-                icon={<ArrowLeft className="h-4 w-4" aria-hidden="true" />}
-                onClick={() => onSelectJob(spotlightJob)}
-                className="w-full justify-center md:w-auto"
-              >
-                مشاهده گزارش
-              </Button>
-            </div>
-          </div>
+              <span className="tabular-nums">
+                {activeQueueCount > 0
+                  ? `${toPersianDigits(activeQueueCount)} آزمایش در صف پردازش و تحلیل زنده است`
+                  : `${toPersianDigits(failedCount)} آزمایش نیازمند بررسی یا تلاش مجدد است`}
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1 font-semibold text-teal-800">
+              <span>مشاهده صف پردازش</span>
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            </span>
+          </button>
         </GlassCard>
       )}
 
-      {/* Reports Bento Grid */}
+      {/* Clean, De-crowded Reports Grid */}
       {filteredJobs.length === 0 ? (
         <GlassCard className="relative z-0 mt-6 rounded-2xl p-10 text-center">
           <p className="text-sm font-medium text-slate-700">
@@ -338,12 +310,11 @@ export function DashboardScreen({
           </div>
         </GlassCard>
       ) : (
-        <div className="relative z-0 mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="relative z-0 mt-6 grid grid-cols-1 gap-5 md:grid-cols-2">
           {filteredJobs.map((job) => {
             const label = job.ai_result?.health_rating?.label;
             const style = getHealthStyle(label);
             const score = job.ai_result?.health_rating?.score;
-            const factorCount = job.ai_result?.factors?.length ?? 0;
 
             return (
               <GlassCard
@@ -354,78 +325,63 @@ export function DashboardScreen({
                 <button
                   type="button"
                   onClick={() => onSelectJob(job)}
-                  className="flex h-full w-full flex-col justify-between rounded-2xl p-5 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                  className="flex h-full w-full flex-col justify-between rounded-2xl p-5 sm:p-6 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
                 >
-                  <div className="w-full">
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-base font-bold text-slate-900 line-clamp-1 group-hover:text-teal-800 transition-colors">
-                          {job.title}
-                        </h3>
+                  {/* Focal Point 1: Title + Category · Date + ScoreRing */}
+                  <div className="flex w-full items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-base font-bold text-slate-900 line-clamp-1 group-hover:text-teal-800 transition-colors">
+                        {job.title}
+                      </h3>
 
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
-                          <span className="font-semibold text-teal-800">
-                            {job.category}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{formatShamsiDate(job.created_at)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">
-                            {toPersianDigits(job.page_count)} صفحه
-                          </span>
-                        </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                        <span className="font-medium text-teal-800">
+                          {job.category}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatShamsiDate(job.created_at)}</span>
                       </div>
 
-                      {typeof score === 'number' ? (
-                        <ScoreRing score={score} label={label} size="sm" />
-                      ) : (
-                        <ChevronLeft
-                          className="h-5 w-5 shrink-0 text-slate-400 transition-transform group-hover:-translate-x-0.5 group-hover:text-teal-700"
-                          aria-hidden="true"
-                        />
-                      )}
+                      {/* Focal Point 2: Single-line test type */}
+                      <p className="mt-3 text-xs text-slate-600 line-clamp-1">
+                        {job.ai_result?.test_type ||
+                          (job.status === 'processing' || job.status === 'pending'
+                            ? 'در حال استخراج و تحلیل هوشمند...'
+                            : 'گزارش آزمایش پزشکی')}
+                      </p>
                     </div>
 
-                    <p className="mt-3 text-xs font-semibold text-slate-700 line-clamp-1">
-                      {job.ai_result?.test_type ||
-                        (job.status === 'processing' || job.status === 'pending'
-                          ? 'در حال استخراج و تحلیل هوشمند...'
-                          : 'آزمایش پزشکی')}
-                    </p>
-
-                    {job.ai_result?.summary_fa && (
-                      <p className="mt-1.5 text-xs leading-relaxed text-slate-600 line-clamp-2">
-                        {job.ai_result.summary_fa}
-                      </p>
+                    {typeof score === 'number' && (
+                      <ScoreRing score={score} label={label} size="sm" />
                     )}
                   </div>
 
-                  <div className="mt-4 flex w-full items-center justify-between border-t border-slate-900/10 pt-3 text-xs">
+                  {/* Focal Point 3: Clear Status + View Action */}
+                  <div className="mt-5 flex w-full items-center justify-between border-t border-slate-900/10 pt-3.5 text-xs">
                     {job.status === 'done' && label ? (
-                      <>
-                        <span className={`font-semibold ${style.textClass}`}>
-                          {style.symbol} وضعیت: {label}
-                        </span>
-                        <span className="flex items-center gap-1 text-slate-600 tabular-nums">
-                          <span>{toPersianDigits(factorCount)} فاکتور</span>
-                          <ChevronLeft
-                            className="h-4 w-4 text-slate-400 transition-transform group-hover:-translate-x-0.5 group-hover:text-teal-700"
-                            aria-hidden="true"
-                          />
-                        </span>
-                      </>
+                      <span className={`font-semibold ${style.textClass}`}>
+                        {style.symbol} وضعیت: {label}
+                      </span>
                     ) : job.status === 'failed' ? (
                       <span className="font-semibold text-rose-700">
-                        ✖ خطا در پردازش — برای بررسی کلیک کنید
+                        ✖ خطا در پردازش
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1.5 font-semibold text-teal-800">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-teal-800 tabular-nums">
                         <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
                           در حال پردازش ({toPersianDigits(job.progress)}٪)
                         </span>
                       </span>
                     )}
+
+                    <span className="flex items-center gap-1 font-medium text-slate-600 group-hover:text-teal-800 transition-colors">
+                      <span>مشاهده</span>
+                      <ChevronLeft
+                        className="h-4 w-4 transition-transform group-hover:-translate-x-0.5"
+                        aria-hidden="true"
+                      />
+                    </span>
                   </div>
                 </button>
               </GlassCard>

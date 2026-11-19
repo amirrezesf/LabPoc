@@ -129,7 +129,8 @@ function normalizeFactorStatus(status: string): FactorStatus {
 
 async function analyzeWithLocalOpenAiEndpoint(
   combinedOcrText: string,
-  title: string
+  title: string,
+  trisomyType?: string
 ): Promise<AiAnalysisResult> {
   const baseUrl = process.env.LLM_BASE_URL!.replace(/\/$/, '');
   const apiKey = process.env.LLM_API_KEY || 'not-needed';
@@ -140,7 +141,7 @@ async function analyzeWithLocalOpenAiEndpoint(
     'فقط و فقط یک JSON معتبر بدون هیچ متن اضافی بازگردانید. تمام توضیحات باید به زبان فارسی روان، دقیق و قابل فهم برای بیمار باشد.';
 
   const userPrompt = `عنوان آزمایش: ${title}
-متن استخراج شده (OCR):
+${trisomyType ? `نوع غربالگری تریزومی: ${trisomyType}\n` : ''}متن استخراج شده (OCR):
 ${combinedOcrText}
 
 خروجی JSON دقیقاً با این ساختار برگردان:
@@ -252,24 +253,28 @@ ${combinedOcrText}
 async function analyzeWithGemini(
   ai: GoogleGenAI,
   combinedOcrText: string,
-  title: string
+  title: string,
+  trisomyType?: string
 ): Promise<AiAnalysisResult> {
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
     contents:
-      `عنوان پرونده آزمایش: ${title}\n\n` +
-      `متن استخراج‌شده از صفحات آزمایش (OCR):\n${combinedOcrText}\n\n` +
+      `عنوان پرونده آزمایش: ${title}\n` +
+      (trisomyType ? `نوع آزمایش غربالگری تریزومی انتخاب‌شده: ${trisomyType}\n` : '') +
+      `\nمتن استخراج‌شده از صفحات آزمایش (OCR):\n${combinedOcrText}\n\n` +
       'لطفاً این برگه آزمایش را دقیقاً تحلیل کن و خروجی JSON ساختارمند تولید کن.\n' +
       'نکات مهم:\n' +
       '- تمام متن‌های تحلیلی به زبان فارسی روان، محترمانه و قابل فهم برای بیمار باشد (از اصطلاحات بیش از حد پیچیده پرهیز کن).\n' +
       '- اگر فاکتوری خارج از محدوده مرجع است، وضعیت آن را دقیقاً «بالا» یا «پایین» مشخص کن و در خلاصه به آن اشاره کن.\n' +
-      '- بخش tags دسته‌بندی سیستم‌های بدن مرتبط با این آزمایش را شامل شود (مثلاً: قند خون، کلیه، لیپید، خونی، کبد، تیروئید).\n' +
+      '- اگر برگه مربوط به غربالگری بارداری و تریزومی (سه‌ماهه اول NT/PAPP-A/Free β-hCG، کواد مارکر سه‌ماهه دوم یا NIPT/cfDNA) است، حتماً نسبت ریسک تریزومی ۲۱، ۱۸ و ۱۳، مقدار MoM، ضخامت NT و کسر جنینی (Fetal Fraction) را با وضعیت دقیق استخراج و به زبان آرامش‌بخش توضیح بده.\n' +
+      '- بخش tags دسته‌بندی سیستم‌های بدن مرتبط با این آزمایش را شامل شود (مثلاً: قند خون، کلیه، لیپید، خونی، کبد، تیروئید یا تریزومی ۲۱، تریزومی ۱۸، تریزومی ۱۳).\n' +
       '- بخش possible_reasons دقیقاً ۳ دلیل محتمل که پزشک این آزمایش را تجویز کرده است، فهرست کند.\n' +
       '- امتیاز سلامت (score) عددی بین ۱ تا ۱۰ متناسب با نتایج آزمایش باشد.',
     config: {
       systemInstruction:
         'شما دستیار تخصصی تفسیر نتایج آزمایشگاهی برای بیماران و کلینیک‌های ایران هستید. ' +
-        'دقت عددی در مقایسه مقدار فاکتور با بازه مرجع را حفظ کنید و توضیحات آموزشی شفاف و غیرتشویش‌زا ارائه دهید.',
+        'دقت عددی در مقایسه مقدار فاکتور با بازه مرجع را حفظ کنید و توضیحات آموزشی شفاف و غیرتشویش‌زا ارائه دهید. ' +
+        'در آزمایش‌های غربالگری بارداری تاکید کنید که نتیجه غربالگری صرفاً برآورد ریسک است و تشخیص قطعی با نظر پزشک زنان یا ژنتیک انجام می‌شود.',
       thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
       responseMimeType: 'application/json',
       responseSchema: {
@@ -615,8 +620,8 @@ export async function runAnalysisPipeline(
     });
 
     const aiResult = process.env.LLM_BASE_URL
-      ? await analyzeWithLocalOpenAiEndpoint(combinedOcrText, job.title)
-      : await analyzeWithGemini(ai, combinedOcrText, job.title);
+      ? await analyzeWithLocalOpenAiEndpoint(combinedOcrText, job.title, job.trisomy_type)
+      : await analyzeWithGemini(ai, combinedOcrText, job.title, job.trisomy_type);
 
     const dartScore = Math.round((aiResult.health_rating.score / 2) * 10) / 10;
 

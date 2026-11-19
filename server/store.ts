@@ -1,18 +1,28 @@
 import fs from 'fs';
 import path from 'path';
 import { LAB_CATEGORIES, type AnalysisJob, type TestCategory } from '../src/types/lab.ts';
-import { createMockLabJobs } from './seedData.ts';
+import { createMockLabJobs, createTrisomyMockJobs } from './seedData.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
 const SEEDED_MARKER = path.join(DATA_DIR, '.seeded');
+const TRISOMY_SEEDED_MARKER = path.join(DATA_DIR, '.seeded-trisomy');
 
 function inferFallbackCategory(job: Partial<AnalysisJob>): TestCategory {
   if (job.category && (LAB_CATEGORIES as readonly string[]).includes(job.category)) {
     return job.category;
   }
   const text = `${job.title ?? ''} ${job.ai_result?.test_type ?? ''}`;
+  if (
+    text.includes('تریزومی') ||
+    text.includes('بارداری') ||
+    text.includes('غربالگری') ||
+    text.includes('NIPT') ||
+    text.includes('PAPP-A')
+  ) {
+    return 'غربالگری بارداری و تریزومی';
+  }
   if (text.includes('تیروئید') || text.includes('هورمون')) return 'تیروئید و هورمون‌ها';
   if (text.includes('کبد')) return 'کبد و گوارش';
   if (text.includes('کلیه') || text.includes('الکترولیت')) return 'کلیه و مجاری ادراری';
@@ -68,6 +78,16 @@ function getJobsArray(): AnalysisJob[] {
       jobsCache = createMockLabJobs();
       persistJobs(jobsCache);
       fs.writeFileSync(SEEDED_MARKER, new Date().toISOString(), 'utf-8');
+      fs.writeFileSync(TRISOMY_SEEDED_MARKER, new Date().toISOString(), 'utf-8');
+    } else if (!fs.existsSync(TRISOMY_SEEDED_MARKER)) {
+      const hasTrisomy = jobsCache.some(
+        (j) => j.category === 'غربالگری بارداری و تریزومی'
+      );
+      if (!hasTrisomy) {
+        jobsCache = [...createTrisomyMockJobs(), ...jobsCache];
+        persistJobs(jobsCache);
+      }
+      fs.writeFileSync(TRISOMY_SEEDED_MARKER, new Date().toISOString(), 'utf-8');
     }
 
     let changed = false;

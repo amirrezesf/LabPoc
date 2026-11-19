@@ -43,6 +43,7 @@ export interface HealthRating {
 
 export const LAB_CATEGORIES = [
   'چک‌آپ کامل',
+  'غربالگری بارداری و تریزومی',
   'آزمایش خون (CBC)',
   'قند و دیابت',
   'چربی خون و قلب',
@@ -54,6 +55,15 @@ export const LAB_CATEGORIES = [
 ] as const;
 
 export type TestCategory = (typeof LAB_CATEGORIES)[number];
+
+export const TRISOMY_TEST_TYPES = [
+  'غربالگری سه‌ماهه اول (NT + Double Marker)',
+  'آزمایش سل‌فری (NIPT / cfDNA)',
+  'کواد مارکر سه‌ماهه دوم (Quad Marker)',
+  'غربالگری ترکیبی / سکوئنشال',
+] as const;
+
+export type TrisomyTestType = (typeof TRISOMY_TEST_TYPES)[number];
 
 export interface AiAnalysisResult {
   test_type: string;
@@ -70,6 +80,7 @@ export interface AnalysisJob {
   title: string;
   category: TestCategory;
   category_auto?: boolean;
+  trisomy_type?: TrisomyTestType;
   status: JobStatus;
   stage: PipelineStage;
   progress: number;
@@ -103,4 +114,10 @@ export interface JobWsEvent {
   job: AnalysisJob;
   message?: string;
   pageNumber?: number;
+}
+
+export interface QueueWsEvent {
+  type: 'queue:snapshot' | JobWsEvent['type'];
+  jobs?: AnalysisJob[];
+  job?: AnalysisJob;
 }

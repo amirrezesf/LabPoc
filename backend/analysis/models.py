@@ -12,6 +12,7 @@ class AnalysisJob(models.Model):
 
     class Category(models.TextChoices):
         FULL_CHECKUP = "چک‌آپ کامل", "چک‌آپ کامل"
+        TRISOMY_PREGNANCY = "غربالگری بارداری و تریزومی", "غربالگری بارداری و تریزومی"
         CBC = "آزمایش خون (CBC)", "آزمایش خون (CBC)"
         GLUCOSE = "قند و دیابت", "قند و دیابت"
         LIPIDS = "چربی خون و قلب", "چربی خون و قلب"

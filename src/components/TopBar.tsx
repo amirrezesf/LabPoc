@@ -1,12 +1,23 @@
 import { Button } from 'glisse';
 import { FlaskConical, Plus } from 'lucide-react';
+import { toPersianDigits } from '../utils/formatters';
 
-export type AppScreen = 'dashboard' | 'add' | 'ocr' | 'ai' | 'detail';
+export type AppScreen =
+  | 'dashboard'
+  | 'trisomy'
+  | 'queue'
+  | 'add'
+  | 'ocr'
+  | 'ai'
+  | 'detail';
 
 interface TopBarProps {
   currentScreen: AppScreen;
   titleText?: string;
+  activeQueueCount?: number;
   onNavigateDashboard: () => void;
+  onNavigateTrisomy: () => void;
+  onNavigateQueue: () => void;
   onNavigateAdd: () => void;
 }
 
@@ -14,6 +25,10 @@ function getDefaultTitle(screen: AppScreen): string {
   switch (screen) {
     case 'dashboard':
       return 'داشبورد آزمایش‌های من';
+    case 'trisomy':
+      return 'غربالگری تریزومی در بارداری';
+    case 'queue':
+      return 'روند و صف پردازش آزمایش‌ها';
     case 'add':
       return 'افزودن نتیجه آزمایش';
     case 'ocr':
@@ -28,14 +43,17 @@ function getDefaultTitle(screen: AppScreen): string {
 export function TopBar({
   currentScreen,
   titleText,
+  activeQueueCount = 0,
   onNavigateDashboard,
+  onNavigateTrisomy,
+  onNavigateQueue,
   onNavigateAdd,
 }: TopBarProps) {
   const activeTitle = titleText || getDefaultTitle(currentScreen);
 
   return (
-    <header className="no-print sticky top-0 z-30 rounded-t-[26px] lg:rounded-tr-none border-b border-white/65 bg-white/45 px-4 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_1px_0_rgba(15,23,42,0.05)] sm:px-6 lg:px-7">
-      <div className="flex h-16 items-center justify-between gap-6">
+    <header className="no-print relative z-30 shrink-0 rounded-t-[26px] lg:rounded-tr-none border-b border-white/75 bg-white/65 px-4 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_1px_0_rgba(15,23,42,0.05)] sm:px-6 lg:px-7">
+      <div className="flex h-16 items-center justify-between gap-4 sm:gap-8">
         {/* Mobile/Tablet Brand Mark + Desktop Unified Window Title */}
         <div className="flex min-w-0 items-center gap-3">
           <button
@@ -54,8 +72,8 @@ export function TopBar({
           </h2>
         </div>
 
-        {/* Center Nav Link on Mobile/Tablet */}
-        <nav className="hidden md:flex lg:hidden items-center gap-6 text-sm font-medium text-slate-700">
+        {/* Mobile/Tablet Clean Navigation Links */}
+        <nav className="flex lg:hidden items-center gap-3 sm:gap-4 text-xs sm:text-sm font-medium text-slate-700">
           <button
             type="button"
             onClick={onNavigateDashboard}
@@ -65,7 +83,32 @@ export function TopBar({
                 : ''
             }`}
           >
-            داشبورد آزمایش‌ها
+            داشبورد
+          </button>
+          <button
+            type="button"
+            onClick={onNavigateTrisomy}
+            className={`min-h-[44px] whitespace-nowrap shrink-0 px-1 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded ${
+              currentScreen === 'trisomy'
+                ? 'text-teal-800 font-semibold underline underline-offset-8 decoration-2'
+                : ''
+            }`}
+          >
+            تریزومی
+          </button>
+          <button
+            type="button"
+            onClick={onNavigateQueue}
+            className={`min-h-[44px] whitespace-nowrap shrink-0 px-1 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded ${
+              currentScreen === 'queue'
+                ? 'text-teal-800 font-semibold underline underline-offset-8 decoration-2'
+                : ''
+            }`}
+          >
+            صف پردازش
+            {activeQueueCount > 0
+              ? ` (${toPersianDigits(activeQueueCount)})`
+              : ''}
           </button>
         </nav>
 

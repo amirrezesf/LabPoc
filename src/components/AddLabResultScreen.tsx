@@ -6,7 +6,9 @@ import {
   ArrowRight,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
+  Dna,
   FileCheck2,
   FileText,
   ImagePlus,
@@ -15,7 +17,12 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { LAB_CATEGORIES, type TestCategory } from '../types/lab';
+import {
+  LAB_CATEGORIES,
+  TRISOMY_TEST_TYPES,
+  type TestCategory,
+  type TrisomyTestType,
+} from '../types/lab';
 import { toPersianDigits } from '../utils/formatters';
 import { generateSampleLabReportFiles } from '../utils/sampleReportGenerator';
 
@@ -26,23 +33,59 @@ interface SelectedImage {
 }
 
 interface AddLabResultScreenProps {
+  initialCategory?: TestCategory;
   onCancel: () => void;
   onJobCreated: (jobId: string) => void;
 }
 
-const TITLE_SUGGESTIONS = [
+const GENERAL_TITLE_SUGGESTIONS = [
   'آزمایش بابا',
   'آزمایش مامان',
   'چک‌آپ خودم',
   'آزمایش پدربزرگ',
 ];
 
+const TRISOMY_TITLE_SUGGESTIONS = [
+  'چک‌آپ بارداری خودم',
+  'آزمایش همسرم',
+  'نوبت دکتر زنان',
+  'گزارش آزمایشگاه',
+];
+
+const TRISOMY_TYPE_OPTIONS: Array<{
+  type: TrisomyTestType;
+  description: string;
+}> = [
+  {
+    type: TRISOMY_TEST_TYPES[0],
+    description: 'هفته‌های ۱۱ تا ۱۳+۶ · سونوگرافی NT و مارکرهای PAPP-A و β-hCG',
+  },
+  {
+    type: TRISOMY_TEST_TYPES[1],
+    description: 'از هفته ۱۰ بارداری · بررسی DNA آزاد جنین و تریزومی‌های ۲۱، ۱۸ و ۱۳',
+  },
+  {
+    type: TRISOMY_TEST_TYPES[2],
+    description: 'هفته‌های ۱۵ تا ۲۰ · بررسی مارکرهای خونی AFP، uE3، hCG و Inhibin-A',
+  },
+  {
+    type: TRISOMY_TEST_TYPES[3],
+    description: 'ارزیابی یکپارچه و ترکیبی نتایج غربالگری سه‌ماهه اول و دوم',
+  },
+];
+
 export function AddLabResultScreen({
+  initialCategory,
   onCancel,
   onJobCreated,
 }: AddLabResultScreenProps) {
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<TestCategory>(LAB_CATEGORIES[0]);
+  const [category, setCategory] = useState<TestCategory>(
+    initialCategory ?? LAB_CATEGORIES[0]
+  );
+  const [trisomyType, setTrisomyType] = useState<TrisomyTestType>(
+    TRISOMY_TEST_TYPES[0]
+  );
   const [images, setImages] = useState<SelectedImage[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [generatingSample, setGeneratingSample] = useState(false);
@@ -74,6 +117,8 @@ export function AddLabResultScreen({
       })),
     [category]
   );
+
+  const isTrisomyCategory = category === 'غربالگری بارداری و تریزومی';
 
   const appendFiles = (fileList: FileList | File[]) => {
     setErrorMsg(null);
@@ -120,7 +165,11 @@ export function AddLabResultScreen({
       setErrorMsg(null);
       const sampleFiles = await generateSampleLabReportFiles();
       if (!title.trim()) {
-        setTitle('آزمایش بابا — چکاپ نمونه');
+        setTitle(
+          isTrisomyCategory
+            ? 'چک‌آپ بارداری خودم — برگه نمونه'
+            : 'آزمایش بابا — چکاپ نمونه'
+        );
       }
       appendFiles(sampleFiles);
     } catch {
@@ -141,6 +190,9 @@ export function AddLabResultScreen({
       const formData = new FormData();
       formData.append('title', title.trim());
       formData.append('category', category);
+      if (isTrisomyCategory) {
+        formData.append('trisomy_type', trisomyType);
+      }
       for (const item of images) {
         formData.append('images', item.file, item.file.name);
       }
@@ -170,10 +222,12 @@ export function AddLabResultScreen({
       <div className="flex items-center justify-between border-b border-white/65 pb-5">
         <div>
           <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">
-            افزودن نتیجه آزمایش
+            {isTrisomyCategory
+              ? 'ثبت آزمایش غربالگری تریزومی در بارداری'
+              : 'افزودن نتیجه آزمایش'}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            عنوان و دسته‌بندی را مشخص کنید و تصاویر صفحات برگه آزمایش را بارگذاری نمایید.
+            عنوان، دسته‌بندی و تصاویر صفحات برگه آزمایش را مشخص و بارگذاری نمایید.
           </p>
         </div>
 
@@ -208,12 +262,19 @@ export function AddLabResultScreen({
                 value={title}
                 onValueChange={setTitle}
                 icon={<FileText className="h-4 w-4" aria-hidden="true" />}
-                placeholder="مثلاً: آزمایش بابا — آبان ۱۴۰۳"
+                placeholder={
+                  isTrisomyCategory
+                    ? 'مثلاً: چک‌آپ بارداری خودم — هفته ۱۲'
+                    : 'مثلاً: آزمایش بابا — آبان ۱۴۰۳'
+                }
               />
             </div>
 
             <div className="mt-3 flex flex-wrap gap-2">
-              {TITLE_SUGGESTIONS.map((suggestion) => (
+              {(isTrisomyCategory
+                ? TRISOMY_TITLE_SUGGESTIONS
+                : GENERAL_TITLE_SUGGESTIONS
+              ).map((suggestion) => (
                 <Button
                   key={suggestion}
                   variant="glass"
@@ -225,7 +286,7 @@ export function AddLabResultScreen({
               ))}
             </div>
 
-            {/* Glisse Category Dropdown */}
+            {/* Glisse Category Dropdown (entire bar opens Menu) */}
             <div className="mt-6 border-t border-slate-900/10 pt-5">
               <span className="block text-sm font-semibold text-slate-900">
                 دسته‌بندی آزمایش
@@ -234,20 +295,88 @@ export function AddLabResultScreen({
                 دسته مرتبط با این برگه آزمایش را از منو انتخاب کنید.
               </p>
 
-              <div className="lab-glass-card relative z-50 mt-3 flex items-center justify-between gap-3 rounded-2xl px-3.5 py-2">
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                  <Tag className="h-4 w-4 text-teal-700" aria-hidden="true" />
-                  <span>{category}</span>
-                </div>
-                <Menu
-                  aria-label="انتخاب دسته‌بندی آزمایش"
-                  icon={<ChevronDown className="h-4 w-4" />}
-                  align="start"
-                  items={categoryMenuItems}
-                />
-              </div>
+              <Menu
+                aria-label="انتخاب دسته‌بندی آزمایش"
+                className="lab-category-menu relative z-50 mt-3 w-full"
+                align="start"
+                icon={
+                  <span className="flex w-full items-center justify-between gap-3 px-3.5 text-sm font-semibold text-slate-900 whitespace-nowrap">
+                    <span className="flex items-center gap-2 truncate">
+                      <Tag
+                        className="h-4 w-4 shrink-0 text-teal-700"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{category}</span>
+                    </span>
+                    <ChevronDown
+                      className="h-4 w-4 shrink-0 text-slate-500"
+                      aria-hidden="true"
+                    />
+                  </span>
+                }
+                items={categoryMenuItems}
+              />
             </div>
           </GlassCard>
+
+          {/* Dedicated Section: Trisomy Screening Test Type */}
+          {isTrisomyCategory && (
+            <GlassCard className="relative z-20 rounded-2xl p-5 sm:p-6">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <Dna className="h-4 w-4 text-teal-700" aria-hidden="true" />
+                <span>نوع آزمایش غربالگری تریزومی</span>
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                مشخص کنید برگه بارگذاری‌شده مربوط به کدام نوع آزمایش غربالگری است.
+              </p>
+
+              <div
+                role="radiogroup"
+                aria-label="نوع آزمایش غربالگری تریزومی"
+                className="mt-4 space-y-2.5"
+              >
+                {TRISOMY_TYPE_OPTIONS.map((option) => {
+                  const selected = trisomyType === option.type;
+                  return (
+                    <button
+                      key={option.type}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => setTrisomyType(option.type)}
+                      className={`flex w-full items-start justify-between gap-3 rounded-xl border px-3.5 py-3 text-right transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+                        selected
+                          ? 'border-teal-700/45 bg-white/90 shadow-[0_4px_14px_rgba(15,118,110,0.12)] ring-1 ring-teal-700/20'
+                          : 'border-white/75 bg-white/45 hover:bg-white/70'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-xs font-bold ${
+                            selected ? 'text-teal-900' : 'text-slate-800'
+                          }`}
+                        >
+                          {option.type}
+                        </div>
+                        <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+                          {option.description}
+                        </p>
+                      </div>
+
+                      <CheckCircle2
+                        className={`mt-0.5 h-4 w-4 shrink-0 transition-opacity ${
+                          selected
+                            ? 'text-teal-700 opacity-100'
+                            : 'text-slate-300 opacity-60'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </GlassCard>
+          )}
 
           {/* Image Picker Card */}
           <GlassCard className="relative z-10 rounded-2xl p-5 sm:p-6">

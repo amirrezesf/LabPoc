@@ -1,10 +1,211 @@
 import type { AnalysisJob } from '../src/types/lab.ts';
 
+export function createTrisomyMockJobs(): AnalysisJob[] {
+  const now = Date.now();
+  const hoursAgo = (h: number) => new Date(now - h * 3600 * 1000).toISOString();
+
+  return [
+    {
+      id: 'mock-job-trisomy-nipt-1403',
+      title: 'آزمایش غربالگری NIPT (DNA آزاد جنین) — هفته ۱۱',
+      category: 'غربالگری بارداری و تریزومی',
+      status: 'done',
+      stage: 'done',
+      progress: 100,
+      current_page: 1,
+      page_count: 1,
+      pages: [],
+      ocr_text:
+        '--- صفحه ۱ ---\nGestational Age: 11 Weeks + 4 Days\nFetal Fraction (cfDNA): 11.4 % (>= 4.0 %)\nTrisomy 21 (Down Syndrome): Low Risk (< 1:10,000)\nTrisomy 18 (Edwards Syndrome): Low Risk (< 1:10,000)\nTrisomy 13 (Patau Syndrome): Low Risk (< 1:10,000)\nSex Chromosome Aneuploidy (SCA): No Aneuploidy Detected',
+      ai_result: {
+        test_type: 'آزمایش سل‌فری / NIPT غربالگری کروموزومی جنین',
+        suggested_category: 'غربالگری بارداری و تریزومی',
+        summary_fa:
+          'نتیجه آزمایش DNA آزاد جنین (NIPT) با کسر جنینی کافی (۱۱.۴ درصد) انجام شده و برای هر سه ناهنجاری کروموزومی تریزومی ۲۱ (سندرم داون)، تریزومی ۱۸ و تریزومی ۱۳ در گروه «کم‌خطر» گزارش شده است. نیازی به اقدام تهاجمی دیده نمی‌شود و پیگیری روتین سونوگرافی بارداری زیر نظر پزشک توصیه می‌گردد.',
+        health_rating: {
+          score: 10,
+          label: 'عالی',
+          reasoning:
+            'کسر جنینی بالاتر از حداقل استاندارد (۴٪) است و ریسک تمام تریزومی‌های ۲۱، ۱۸ و ۱۳ در محدوده کم‌خطر قرار دارد.',
+        },
+        tags: {
+          'تریزومی ۲۱': 'عالی',
+          'تریزومی ۱۸': 'عالی',
+          'تریزومی ۱۳': 'عالی',
+          'کسر جنینی': 'عالی',
+        },
+        possible_reasons: [
+          'غربالگری غیرتهاجمی و دقیق کروموزوم‌های ۲۱، ۱۸ و ۱۳ جنین از هفته دهم بارداری',
+          'بررسی کفایت DNA آزاد جنین (Fetal Fraction) در خون مادر',
+          'اطمینان خاطر از سلامت کروموزومی جنین بدون نیاز به نمونه‌برداری تهاجمی',
+        ],
+        factors: [
+          {
+            name: 'Trisomy 21 (Down Syndrome) — NIPT',
+            value: 'Low Risk (< 1:10,000)',
+            unit: '',
+            reference_range: 'Low Risk',
+            status: 'نرمال',
+            explanation_fa:
+              'احتمال ابتلا به سندرم داون (تریزومی ۲۱) در این آزمایش بسیار پایین و کم‌خطر گزارش شده است.',
+          },
+          {
+            name: 'Trisomy 18 (Edwards Syndrome) — NIPT',
+            value: 'Low Risk (< 1:10,000)',
+            unit: '',
+            reference_range: 'Low Risk',
+            status: 'نرمال',
+            explanation_fa:
+              'ریسک تریزومی ۱۸ (سندرم ادواردز) در محدوده کاملاً کم‌خطر قرار دارد.',
+          },
+          {
+            name: 'Trisomy 13 (Patau Syndrome) — NIPT',
+            value: 'Low Risk (< 1:10,000)',
+            unit: '',
+            reference_range: 'Low Risk',
+            status: 'نرمال',
+            explanation_fa:
+              'ریسک تریزومی ۱۳ (سندرم پاتائو) منفی و کم‌خطر است.',
+          },
+          {
+            name: 'Fetal Fraction (cfDNA)',
+            value: '11.4',
+            unit: '%',
+            reference_range: '>= 4.0',
+            status: 'نرمال',
+            explanation_fa:
+              'درصد DNA آزاد جنینی در خون مادر بسیار مناسب است و دقت آزمایش را تضمین می‌کند.',
+          },
+          {
+            name: 'Sex Chromosome Aneuploidy (SCA)',
+            value: 'No Aneuploidy',
+            unit: '',
+            reference_range: 'Negative',
+            status: 'نرمال',
+            explanation_fa:
+              'ناهنجاری عددی در کروموزوم‌های جنسی مشاهده نشده است.',
+          },
+        ],
+      },
+      dart_health_score: 5.0,
+      error_message: null,
+      created_at: hoursAgo(2),
+      updated_at: hoursAgo(2),
+    },
+    {
+      id: 'mock-job-trisomy-first-trimester-1403',
+      title: 'غربالگری سه‌ماهه اول بارداری (NT + Double Marker) — هفته ۱۲',
+      category: 'غربالگری بارداری و تریزومی',
+      status: 'done',
+      stage: 'done',
+      progress: 100,
+      current_page: 2,
+      page_count: 2,
+      pages: [],
+      ocr_text:
+        '--- صفحه ۱ ---\nGestational Age: 12 Weeks + 2 Days (CRL: 58 mm)\nNuchal Translucency (NT): 1.4 mm (< 2.5 mm)\nNasal Bone (NB): Present\nPAPP-A: 1.28 MoM (0.50 - 2.50)\nFree Beta-hCG: 0.94 MoM (0.50 - 2.50)\n\n--- صفحه ۲ ---\nTrisomy 21 Combined Risk: 1 : 3,420 (Cutoff 1:250 - Low Risk)\nTrisomy 18 Combined Risk: 1 : 12,500 (Cutoff 1:100 - Low Risk)\nTrisomy 13 Combined Risk: 1 : 18,000 (Cutoff 1:100 - Low Risk)',
+      ai_result: {
+        test_type: 'غربالگری ترکیبی سه‌ماهه اول بارداری (NT + PAPP-A + Free β-hCG)',
+        suggested_category: 'غربالگری بارداری و تریزومی',
+        summary_fa:
+          'نتایج غربالگری سه‌ماهه اول شامل ضخامت چین گردنی (NT = 1.4 mm)، رویت استخوان بینی و مارکرهای خونی PAPP-A و Free Beta-hCG همگی در محدوده نرمال قرار دارند. ریسک ترکیبی برای تریزومی‌های ۲۱، ۱۸ و ۱۳ با فاصله زیاد در محدوده «کم‌خطر» محاسبه شده است.',
+        health_rating: {
+          score: 9,
+          label: 'عالی',
+          reasoning:
+            'شاخص‌های سونوگرافی (NT و استخوان بینی) و مارکرهای بیوشیمیایی نرمال هستند و ریسک تریزومی‌ها بسیار پایین است.',
+        },
+        tags: {
+          'تریزومی ۲۱': 'عالی',
+          'تریزومی ۱۸': 'عالی',
+          'تریزومی ۱۳': 'عالی',
+          'سونوگرافی NT': 'عالی',
+        },
+        possible_reasons: [
+          'ارزیابی ریسک تریزومی ۲۱، ۱۸ و ۱۳ در هفته ۱۱ تا ۱۳ بارداری',
+          'بررسی ضخامت چین پشت گردن جنین (NT) و استخوان بینی در کنار مارکرهای خونی مادر',
+          'پایش سلامت جفت و رشد اولیه جنین از طریق شاخص PAPP-A MoM',
+        ],
+        factors: [
+          {
+            name: 'Trisomy 21 Combined Risk',
+            value: '1 : 3,420',
+            unit: 'Risk',
+            reference_range: '< 1 : 250 (Low Risk)',
+            status: 'نرمال',
+            explanation_fa:
+              'ریسک سندرم داون بسیار کمتر از حد آستانه (۱ به ۲۵۰) است و نتیجه کم‌خطر محسوب می‌شود.',
+          },
+          {
+            name: 'Trisomy 18 Combined Risk',
+            value: '1 : 12,500',
+            unit: 'Risk',
+            reference_range: '< 1 : 100 (Low Risk)',
+            status: 'نرمال',
+            explanation_fa:
+              'ریسک تریزومی ۱۸ در محدوده کاملاً کم‌خطر و نرمال قرار دارد.',
+          },
+          {
+            name: 'Trisomy 13 Combined Risk',
+            value: '1 : 18,000',
+            unit: 'Risk',
+            reference_range: '< 1 : 100 (Low Risk)',
+            status: 'نرمال',
+            explanation_fa:
+              'ریسک تریزومی ۱۳ بسیار پایین و در محدوده ایمن گزارش شده است.',
+          },
+          {
+            name: 'Nuchal Translucency (NT)',
+            value: '1.4',
+            unit: 'mm',
+            reference_range: '< 2.5',
+            status: 'نرمال',
+            explanation_fa:
+              'ضخامت مایع پشت گردن جنین در سونوگرافی کاملاً طبیعی و زیر حد آستانه است.',
+          },
+          {
+            name: 'PAPP-A',
+            value: '1.28',
+            unit: 'MoM',
+            reference_range: '0.50 - 2.50',
+            status: 'نرمال',
+            explanation_fa:
+              'پروتئین مرتبط با بارداری (PAPP-A) در سطح استاندارد و مطلوب جفتی قرار دارد.',
+          },
+          {
+            name: 'Free Beta-hCG',
+            value: '0.94',
+            unit: 'MoM',
+            reference_range: '0.50 - 2.50',
+            status: 'نرمال',
+            explanation_fa:
+              'مقدار MoM هورمون بتا-اچ‌سی‌جی آزاد کاملاً متعادل و نزدیک به ۱ است.',
+          },
+          {
+            name: 'Nasal Bone (NB)',
+            value: 'Present',
+            unit: '',
+            reference_range: 'Present',
+            status: 'نرمال',
+            explanation_fa:
+              'استخوان بینی جنین در سونوگرافی به‌طور طبیعی رویت شده است.',
+          },
+        ],
+      },
+      dart_health_score: 4.5,
+      error_message: null,
+      created_at: hoursAgo(12),
+      updated_at: hoursAgo(12),
+    },
+  ];
+}
+
 export function createMockLabJobs(): AnalysisJob[] {
   const now = Date.now();
   const hoursAgo = (h: number) => new Date(now - h * 3600 * 1000).toISOString();
 
   return [
+    ...createTrisomyMockJobs(),
     {
       id: 'mock-job-annual-checkup-1403',
       title: 'چک آپ سالانه ۱۴۰۳ — پکیج کامل',

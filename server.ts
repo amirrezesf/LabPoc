@@ -17,10 +17,12 @@ import {
 } from './server/store.ts';
 import {
   LAB_CATEGORIES,
+  TRISOMY_TEST_TYPES,
   type AnalysisJob,
   type JobWsEvent,
   type PageArtifact,
   type TestCategory,
+  type TrisomyTestType,
 } from './src/types/lab.ts';
 
 const PORT = 3000;
@@ -57,49 +59,93 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const roomClients = new Map<string, Set<WebSocket>>();
+  const queueClients = new Set<WebSocket>();
 
-  function broadcastToJob(jobId: string, event: JobWsEvent) {
-    const clients = roomClients.get(jobId);
-    if (!clients) return;
-    const payload = JSON.stringify(event);
-    for (const ws of clients) {
+  function broadcastQueueSnapshot() {
+    if (queueClients.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'queue:snapshot',
+      jobs: listJobs(1, 50).results,
+    });
+    for (const ws of queueClients) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(payload);
       }
     }
   }
 
-  wss.on('connection', (ws: WebSocket, _req: http.IncomingMessage, jobId: string) => {
-    if (!roomClients.has(jobId)) {
-      roomClients.set(jobId, new Set());
-    }
-    roomClients.get(jobId)!.add(ws);
-
-    const existing = getJob(jobId);
-    if (existing) {
-      const snapshot: JobWsEvent = { type: 'job:snapshot', job: existing };
-      ws.send(JSON.stringify(snapshot));
-    }
-
-    ws.on('close', () => {
-      const set = roomClients.get(jobId);
-      if (set) {
-        set.delete(ws);
-        if (set.size === 0) {
-          roomClients.delete(jobId);
+  function broadcastToJob(jobId: string, event: JobWsEvent) {
+    const payload = JSON.stringify(event);
+    const clients = roomClients.get(jobId);
+    if (clients) {
+      for (const ws of clients) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(payload);
         }
       }
-    });
-  });
+    }
+    for (const ws of queueClients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  }
+
+  wss.on(
+    'connection',
+    (ws: WebSocket, _req: http.IncomingMessage, channel: { kind: 'job'; jobId: string } | { kind: 'queue' }) => {
+      if (channel.kind === 'queue') {
+        queueClients.add(ws);
+        ws.send(
+          JSON.stringify({
+            type: 'queue:snapshot',
+            jobs: listJobs(1, 50).results,
+          })
+        );
+        ws.on('close', () => {
+          queueClients.delete(ws);
+        });
+        return;
+      }
+
+      const { jobId } = channel;
+      if (!roomClients.has(jobId)) {
+        roomClients.set(jobId, new Set());
+      }
+      roomClients.get(jobId)!.add(ws);
+
+      const existing = getJob(jobId);
+      if (existing) {
+        const snapshot: JobWsEvent = { type: 'job:snapshot', job: existing };
+        ws.send(JSON.stringify(snapshot));
+      }
+
+      ws.on('close', () => {
+        const set = roomClients.get(jobId);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) {
+            roomClients.delete(jobId);
+          }
+        }
+      });
+    }
+  );
 
   server.on('upgrade', (req, socket, head) => {
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (url.pathname === '/ws/queue' || url.pathname === '/ws/queue/') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req, { kind: 'queue' });
+        });
+        return;
+      }
       const match = url.pathname.match(/^\/ws\/job\/([^/]+)\/?$/);
       if (match) {
         const jobId = decodeURIComponent(match[1]);
         wss.handleUpgrade(req, socket, head, (ws) => {
-          wss.emit('connection', ws, req, jobId);
+          wss.emit('connection', ws, req, { kind: 'job', jobId });
         });
       }
     } catch {
@@ -154,11 +200,19 @@ async function startServer() {
       status: 'pending',
     }));
 
+    const rawTrisomyType = String(req.body?.trisomy_type || '').trim();
+    const trisomyType: TrisomyTestType | undefined =
+      category === 'غربالگری بارداری و تریزومی' &&
+      (TRISOMY_TEST_TYPES as readonly string[]).includes(rawTrisomyType)
+        ? (rawTrisomyType as TrisomyTestType)
+        : undefined;
+
     const newJob: AnalysisJob = {
       id: jobId,
       title,
       category,
       category_auto: isAutoCategory,
+      ...(trisomyType ? { trisomy_type: trisomyType } : {}),
       status: 'pending',
       stage: 'queued',
       progress: 5,
@@ -174,6 +228,7 @@ async function startServer() {
     };
 
     createJobRecord(newJob);
+    broadcastQueueSnapshot();
 
     // Trigger asynchronous background pipeline (OCR -> AI -> Save)
     setImmediate(() => {
@@ -213,6 +268,7 @@ async function startServer() {
       res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
       return;
     }
+    broadcastQueueSnapshot();
     res.status(204).send();
   });
 
