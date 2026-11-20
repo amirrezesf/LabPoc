@@ -107,25 +107,24 @@ def _get_paddle_ocr(lang: str, use_gpu: bool):
     key = f"{lang}:{use_gpu}"
     if key not in _PADDLE_CACHE:
         _PADDLE_CACHE[key] = PaddleOCR(
-            use_angle_cls=True,
             lang=lang,
-            use_gpu=use_gpu,
-            show_log=False,
+            engine="onnxruntime",
+            device="cpu",
+            use_textline_orientation=True,
         )
     return _PADDLE_CACHE[key]
 
 
 def _get_paddle_structure(lang: str, use_gpu: bool):
-    from paddleocr import PPStructure
+    from paddleocr import PPStructureV3
 
     key = f"table:{lang}:{use_gpu}"
     if key not in _PADDLE_TABLE_CACHE:
-        _PADDLE_TABLE_CACHE[key] = PPStructure(
-            table=True,
-            ocr=True,
+        _PADDLE_TABLE_CACHE[key] = PPStructureV3(
             lang=lang,
-            use_gpu=use_gpu,
-            show_log=False,
+            engine="onnxruntime",
+            device="cpu",
+            use_table_recognition=True,
         )
     return _PADDLE_TABLE_CACHE[key]
 
@@ -209,42 +208,35 @@ def run_ocr(
         if req.use_table_structure:
             try:
                 struct_engine = _get_paddle_structure(paddle_lang, req.use_gpu)
-                regions = struct_engine(img_np)
-                for region in regions:
-                    if region.get("type") == "table":
-                        html = (region.get("res") or {}).get("html", "")
-                        if html:
-                            table_chunks.append(html)
-                    else:
-                        for item in region.get("res") or []:
-                            txt = str(item.get("text") or "").strip()
-                            conf = float(item.get("confidence") or 0.85)
-                            if txt:
-                                confidences.append(conf)
-                                lines.append({"text": txt, "confidence": conf})
+                for region in struct_engine.predict(img_np):
+                    html = str(region.get("html") or "").strip()
+                    if html:
+                        table_chunks.append(html)
+                    markdown = str(region.get("markdown") or "").strip()
+                    if markdown:
+                        table_chunks.append(markdown)
             except Exception:
                 table_chunks = []
 
         if not lines and not table_chunks:
             ocr = _get_paddle_ocr(paddle_lang, req.use_gpu)
-            result = ocr.ocr(img_np, cls=True) or []
-            for page_res in result:
-                if not page_res:
-                    continue
-                for entry in page_res:
-                    bbox, (text, conf) = entry
+            result = ocr.predict(img_np) or []
+            for page in result:
+                texts = page.get("rec_texts") or []
+                scores = page.get("rec_scores") or []
+                boxes = page.get("rec_polys") or page.get("dt_polys") or []
+                for index, text in enumerate(texts):
                     clean = str(text or "").strip()
                     if not clean:
                         continue
-                    c = float(conf)
+                    c = float(scores[index]) if index < len(scores) else 0.85
                     confidences.append(c)
-                    lines.append(
-                        {
-                            "text": clean,
-                            "confidence": c,
-                            "bbox": [[float(pt[0]), float(pt[1])] for pt in bbox],
-                        }
-                    )
+                    item: dict[str, Any] = {"text": clean, "confidence": c}
+                    if index < len(boxes):
+                        item["bbox"] = [
+                            [float(pt[0]), float(pt[1])] for pt in boxes[index]
+                        ]
+                    lines.append(item)
 
     if table_chunks:
         text_part = (
