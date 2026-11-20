@@ -1,6 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   LAB_CATEGORIES,
   type AiAnalysisResult,
@@ -8,423 +7,705 @@ import {
   type FactorStatus,
   type HealthLabel,
   type JobWsEvent,
+  type LabFactor,
+  type LlmSettings,
   type TestCategory,
+  type TrisomyAdditionalResult,
+  type TrisomyDetails,
+  type TrisomyMainResult,
+  type TrisomyRiskCategory,
 } from '../src/types/lab.ts';
 import { getJob, UPLOADS_DIR, updateJobRecord } from './store.ts';
+import {
+  extractPageOcrWithEngine,
+  getOcrEngineLabelFa,
+} from './ocrProviders.ts';
+import {
+  buildOpenAiEndpoint,
+  getLlmSettings,
+  renderGeneralPromptTemplate,
+  renderTrisomyPromptTemplate,
+} from './settingsStore.ts';
 
 type BroadcastFn = (jobId: string, event: JobWsEvent) => void;
 
 const activeRuns = new Set<string>();
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+function resolveProviderCredentials(settings: LlmSettings): {
+  baseUrl: string;
+  apiKey: string;
+  ocrModel: string;
+  analysisModel: string;
+} {
+  const baseUrl = (settings.llmBaseUrl || process.env.LLM_BASE_URL || '').trim();
+  if (!baseUrl) {
     throw new Error(
-      'کلید دسترسی هوش مصنوعی (GEMINI_API_KEY) در تنظیمات سرور تعریف نشده است.'
+      'آدرس سرور مدل (Base URL) در تنظیمات LLM وارد نشده است.'
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
+  const envVarName = settings.apiKeyEnvVar || 'LLM_API_KEY';
+  const apiKey =
+    process.env[envVarName] || process.env.LLM_API_KEY || 'not-needed';
+  const analysisModel =
+    settings.llmModel || process.env.LLM_MODEL || 'nmotron-opencode';
+  const ocrModel = settings.ocrModel || analysisModel;
 
-interface OcrPageOutput {
-  isLabReport: boolean;
-  isBlurryOrUnreadable: boolean;
-  qualityScore: number;
-  skipReasonFa: string;
-  extractedText: string;
-}
-
-async function extractPageOcr(
-  ai: GoogleGenAI,
-  imagePath: string,
-  mimeType: string
-): Promise<OcrPageOutput> {
-  const imageBuffer = fs.readFileSync(imagePath);
-  const base64Data = imageBuffer.toString('base64');
-
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: mimeType || 'image/jpeg',
-            data: base64Data,
-          },
-        },
-        {
-          text:
-            'این تصویر را از نظر کیفیت و مرتبط بودن با برگه آزمایش پزشکی بررسی کن و سپس متن کامل آزمایش را استخراج نما.\n' +
-            'قوانین:\n' +
-            '1. اگر تصویر تار، غیرقابل خواندن، یا غیرمرتبط با برگه آزمایش پزشکی (مثلاً عکس منظره، رسید خرید یا کاغذ سفید) است، فیلدهای کیفیت را با دلیل فارسی مشخص کن.\n' +
-            '2. اگر برگه آزمایش است، تمام نام آزمایش‌ها، مقادیر عددی، واحدها و محدوده‌های مرجع (Reference Range) را دقیقاً به صورت متن ساختارمند استخراج کن.',
-        },
-      ],
-    },
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          isLabReport: {
-            type: Type.BOOLEAN,
-            description: 'آیا این تصویر یک برگه یا گزارش آزمایش پزشکی است؟',
-          },
-          isBlurryOrUnreadable: {
-            type: Type.BOOLEAN,
-            description: 'آیا تصویر بیش از حد تار یا ناخوانا است؟',
-          },
-          qualityScore: {
-            type: Type.INTEGER,
-            description: 'امتیاز کیفیت تصویر از 0 تا 100',
-          },
-          skipReasonFa: {
-            type: Type.STRING,
-            description:
-              'در صورت نامعتبر بودن یا تار بودن، دلیل کوتاه به فارسی (در غیر این صورت رشته خالی)',
-          },
-          extractedText: {
-            type: Type.STRING,
-            description: 'متن کامل استخراج‌شده از برگه آزمایش شامل فاکتورها، اعداد و بازه مرجع',
-          },
-        },
-        required: [
-          'isLabReport',
-          'isBlurryOrUnreadable',
-          'qualityScore',
-          'skipReasonFa',
-          'extractedText',
-        ],
-      },
-    },
-  });
-
-  const raw = (response.text ?? '{}').trim();
-  return JSON.parse(raw) as OcrPageOutput;
+  return { baseUrl, apiKey, ocrModel, analysisModel };
 }
 
 function normalizeHealthLabel(label: string): HealthLabel {
+  const clean = (label || '').trim();
   const valid: HealthLabel[] = ['عالی', 'خوب', 'متوسط', 'ضعیف', 'بحرانی'];
-  if (valid.includes(label as HealthLabel)) {
-    return label as HealthLabel;
+  if (valid.includes(clean as HealthLabel)) {
+    return clean as HealthLabel;
   }
+  const lower = clean.toLowerCase();
+  if (lower === 'excellent') return 'عالی';
+  if (lower === 'good') return 'خوب';
+  if (lower === 'moderate' || lower === 'fair') return 'متوسط';
+  if (lower === 'poor') return 'ضعیف';
+  if (lower === 'critical') return 'بحرانی';
   return 'متوسط';
 }
 
 function normalizeFactorStatus(status: string): FactorStatus {
+  const clean = (status || '').trim();
   const valid: FactorStatus[] = ['نرمال', 'بالا', 'پایین', 'ناشناخت'];
-  if (valid.includes(status as FactorStatus)) {
-    return status as FactorStatus;
+  if (valid.includes(clean as FactorStatus)) {
+    return clean as FactorStatus;
   }
+  const lower = clean.toLowerCase();
+  if (lower === 'normal') return 'نرمال';
+  if (lower === 'high') return 'بالا';
+  if (lower === 'low') return 'پایین';
   return 'ناشناخت';
 }
 
-async function analyzeWithLocalOpenAiEndpoint(
-  combinedOcrText: string,
-  title: string,
-  trisomyType?: string
-): Promise<AiAnalysisResult> {
-  const baseUrl = process.env.LLM_BASE_URL!.replace(/\/$/, '');
-  const apiKey = process.env.LLM_API_KEY || 'not-needed';
-  const model = process.env.LLM_MODEL || 'nmotron-opencode';
-
-  const systemPrompt =
-    'شما یک دستیار پزشکی هوشمند متخصص تفسیر برگه‌های آزمایشگاه بالینی در ایران هستید. ' +
-    'فقط و فقط یک JSON معتبر بدون هیچ متن اضافی بازگردانید. تمام توضیحات باید به زبان فارسی روان، دقیق و قابل فهم برای بیمار باشد.';
-
-  const userPrompt = `عنوان آزمایش: ${title}
-${trisomyType ? `نوع غربالگری تریزومی: ${trisomyType}\n` : ''}متن استخراج شده (OCR):
-${combinedOcrText}
-
-خروجی JSON دقیقاً با این ساختار برگردان:
-{
-  "test_type": "نوع آزمایش به فارسی",
-  "summary_fa": "خلاصه ۲ تا ۳ جمله‌ای به فارسی با اشاره به موارد غیرطبیعی",
-  "health_rating": {
-    "score": 1 تا 10,
-    "label": "یکی از: عالی | خوب | متوسط | ضعیف | بحرانی",
-    "reasoning": "یک جمله توضیح امتیاز"
-  },
-  "tags": [{"category": "نام بخش مثل قند خون یا کلیه یا لیپید", "label": "عالی | خوب | متوسط | ضعیف | بحرانی"}],
-  "possible_reasons": ["دلیل ۱", "دلیل ۲", "دلیل ۳"],
-  "factors": [
-    {
-      "name": "نام فاکتور مطابق برگه",
-      "value": "مقدار",
-      "unit": "واحد",
-      "reference_range": "محدوده مرجع",
-      "status": "نرمال | بالا | پایین | ناشناخت",
-      "explanation_fa": "توضیح یک خطی ساده برای بیمار"
-    }
-  ]
-}`;
-
-  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      response_format: { type: 'json_object' },
-    }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`خطا در ارتباط با سرور مدل محلی (${res.status})`);
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
   }
+  return trimmed;
+}
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+interface RawParsedAiJson {
+  test_type?: string;
+  suggested_category?: string;
+  test_categories?: string[];
+  summary_fa?: string;
+  health_rating?: {
+    score?: number | string;
+    label?: string;
+    reasoning?: string;
+    reasoning_fa?: string;
   };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error('پاسخ معتبری از مدل محلی دریافت نشد.');
-  }
+  tags?: Array<{ category?: string; label?: string }> | Record<string, string>;
+  tag_items?: Array<{ category?: string; label?: string }>;
+  possible_reasons?: string[];
+  factors?: Array<{
+    name?: string;
+    value?: string | number;
+    unit?: string | null;
+    reference_range?: string | null;
+    reference_min?: number | null;
+    reference_max?: number | null;
+    status?: string;
+    clinical_significance?: string;
+    explanation_fa?: string;
+  }>;
+}
 
-  const parsed = JSON.parse(content) as {
-    test_type: string;
-    summary_fa: string;
-    health_rating: { score: number; label: string; reasoning: string };
-    tags: Array<{ category: string; label: string }> | Record<string, string>;
-    possible_reasons: string[];
-    factors: Array<{
-      name: string;
-      value: string;
-      unit: string;
-      reference_range: string;
-      status: string;
-      explanation_fa: string;
-    }>;
-  };
-
+function normalizeParsedAiResult(parsed: RawParsedAiJson): AiAnalysisResult {
   const tagMap: Record<string, HealthLabel> = {};
-  if (Array.isArray(parsed.tags)) {
-    for (const item of parsed.tags) {
+  const tagItems = parsed.tag_items ?? (Array.isArray(parsed.tags) ? parsed.tags : null);
+  if (Array.isArray(tagItems)) {
+    for (const item of tagItems) {
       if (item.category) {
-        tagMap[item.category] = normalizeHealthLabel(item.label);
+        tagMap[item.category] = normalizeHealthLabel(String(item.label || ''));
       }
     }
   } else if (parsed.tags && typeof parsed.tags === 'object') {
     for (const [k, v] of Object.entries(parsed.tags)) {
-      tagMap[k] = normalizeHealthLabel(String(v));
+      if (k) {
+        tagMap[k] = normalizeHealthLabel(String(v));
+      }
     }
   }
 
-  const clampedScore = Math.max(
-    1,
-    Math.min(10, Math.round(Number(parsed.health_rating?.score || 5)))
-  );
+  const rawScore = Number(parsed.health_rating?.score ?? 5);
+  const clampedScore = Number.isFinite(rawScore)
+    ? Math.max(1, Math.min(10, Math.round(rawScore)))
+    : 5;
+
+  const suggestedCategory: TestCategory | undefined = (
+    LAB_CATEGORIES as readonly string[]
+  ).includes(parsed.suggested_category || '')
+    ? (parsed.suggested_category as TestCategory)
+    : undefined;
 
   return {
     test_type: parsed.test_type || 'آزمایش پزشکی',
+    ...(suggestedCategory ? { suggested_category: suggestedCategory } : {}),
+    ...(Array.isArray(parsed.test_categories)
+      ? { test_categories: parsed.test_categories.filter(Boolean).map(String) }
+      : {}),
     summary_fa: parsed.summary_fa || '',
     health_rating: {
       score: clampedScore,
       label: normalizeHealthLabel(parsed.health_rating?.label || 'متوسط'),
-      reasoning: parsed.health_rating?.reasoning || '',
+      reasoning:
+        parsed.health_rating?.reasoning_fa ||
+        parsed.health_rating?.reasoning ||
+        '',
     },
     tags: tagMap,
-    possible_reasons: (parsed.possible_reasons || []).slice(0, 3),
+    possible_reasons: (parsed.possible_reasons || []).slice(0, 3).map(String),
     factors: (parsed.factors || []).map((f) => ({
       name: f.name || '',
       value: String(f.value ?? ''),
-      unit: f.unit || '',
-      reference_range: f.reference_range || '',
-      status: normalizeFactorStatus(f.status),
+      unit: f.unit ? String(f.unit) : '',
+      reference_range: f.reference_range ? String(f.reference_range) : '',
+      ...(typeof f.reference_min === 'number'
+        ? { reference_min: f.reference_min }
+        : {}),
+      ...(typeof f.reference_max === 'number'
+        ? { reference_max: f.reference_max }
+        : {}),
+      status: normalizeFactorStatus(f.status || ''),
+      ...(f.clinical_significance
+        ? { clinical_significance: String(f.clinical_significance) }
+        : {}),
       explanation_fa: f.explanation_fa || '',
     })),
   };
 }
 
-async function analyzeWithGemini(
-  ai: GoogleGenAI,
-  combinedOcrText: string,
-  title: string,
-  trisomyType?: string
-): Promise<AiAnalysisResult> {
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents:
-      `عنوان پرونده آزمایش: ${title}\n` +
-      (trisomyType ? `نوع آزمایش غربالگری تریزومی انتخاب‌شده: ${trisomyType}\n` : '') +
-      `\nمتن استخراج‌شده از صفحات آزمایش (OCR):\n${combinedOcrText}\n\n` +
-      'لطفاً این برگه آزمایش را دقیقاً تحلیل کن و خروجی JSON ساختارمند تولید کن.\n' +
-      'نکات مهم:\n' +
-      '- تمام متن‌های تحلیلی به زبان فارسی روان، محترمانه و قابل فهم برای بیمار باشد (از اصطلاحات بیش از حد پیچیده پرهیز کن).\n' +
-      '- اگر فاکتوری خارج از محدوده مرجع است، وضعیت آن را دقیقاً «بالا» یا «پایین» مشخص کن و در خلاصه به آن اشاره کن.\n' +
-      '- اگر برگه مربوط به غربالگری بارداری و تریزومی (سه‌ماهه اول NT/PAPP-A/Free β-hCG، کواد مارکر سه‌ماهه دوم یا NIPT/cfDNA) است، حتماً نسبت ریسک تریزومی ۲۱، ۱۸ و ۱۳، مقدار MoM، ضخامت NT و کسر جنینی (Fetal Fraction) را با وضعیت دقیق استخراج و به زبان آرامش‌بخش توضیح بده.\n' +
-      '- بخش tags دسته‌بندی سیستم‌های بدن مرتبط با این آزمایش را شامل شود (مثلاً: قند خون، کلیه، لیپید، خونی، کبد، تیروئید یا تریزومی ۲۱، تریزومی ۱۸، تریزومی ۱۳).\n' +
-      '- بخش possible_reasons دقیقاً ۳ دلیل محتمل که پزشک این آزمایش را تجویز کرده است، فهرست کند.\n' +
-      '- امتیاز سلامت (score) عددی بین ۱ تا ۱۰ متناسب با نتایج آزمایش باشد.',
-    config: {
-      systemInstruction:
-        'شما دستیار تخصصی تفسیر نتایج آزمایشگاهی برای بیماران و کلینیک‌های ایران هستید. ' +
-        'دقت عددی در مقایسه مقدار فاکتور با بازه مرجع را حفظ کنید و توضیحات آموزشی شفاف و غیرتشویش‌زا ارائه دهید. ' +
-        'در آزمایش‌های غربالگری بارداری تاکید کنید که نتیجه غربالگری صرفاً برآورد ریسک است و تشخیص قطعی با نظر پزشک زنان یا ژنتیک انجام می‌شود.',
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          test_type: {
-            type: Type.STRING,
-            description: 'نوع آزمایش به فارسی (مثلاً آزمایش خون کامل و بیوشیمی)',
-          },
-          suggested_category: {
-            type: Type.STRING,
-            description: `دقیقاً یکی از دسته‌های از پیش تعریف‌شده: ${LAB_CATEGORIES.join('، ')}`,
-          },
-          summary_fa: {
-            type: Type.STRING,
-            description: 'خلاصه ۲ تا ۳ جمله‌ای به فارسی با تمرکز بر موارد مهم و غیرطبیعی',
-          },
-          health_rating: {
-            type: Type.OBJECT,
-            properties: {
-              score: { type: Type.INTEGER, description: 'امتیاز کلی سلامت از 1 تا 10' },
-              label: {
-                type: Type.STRING,
-                description: 'دقیقاً یکی از: عالی، خوب، متوسط، ضعیف، بحرانی',
-              },
-              reasoning: {
-                type: Type.STRING,
-                description: 'یک جمله کوتاه فارسی برای توضیح علت امتیاز',
-              },
-            },
-            required: ['score', 'label', 'reasoning'],
-          },
-          tag_items: {
-            type: Type.ARRAY,
-            description: 'برچسب وضعیت دستگاه‌های بدن مثل قند خون، کلیه، لیپید',
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                category: { type: Type.STRING },
-                label: {
-                  type: Type.STRING,
-                  description: 'دقیقاً یکی از: عالی، خوب، متوسط، ضعیف، بحرانی',
-                },
-              },
-              required: ['category', 'label'],
-            },
-          },
-          possible_reasons: {
-            type: Type.ARRAY,
-            description: '۳ دلیل محتمل تجویز این آزمایش',
-            items: { type: Type.STRING },
-          },
-          factors: {
-            type: Type.ARRAY,
-            description: 'فهرست تمام فاکتورهای استخراج‌شده از برگه آزمایش',
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING, description: 'نام فاکتور همان‌طور که در برگه چاپ شده' },
-                value: { type: Type.STRING, description: 'مقدار اندازه‌گیری‌شده' },
-                unit: { type: Type.STRING, description: 'واحد اندازه‌گیری' },
-                reference_range: { type: Type.STRING, description: 'محدوده مرجع نرمال' },
-                status: {
-                  type: Type.STRING,
-                  description: 'دقیقاً یکی از: نرمال، بالا، پایین، ناشناخت',
-                },
-                explanation_fa: {
-                  type: Type.STRING,
-                  description: 'توضیح یک خطی ساده به فارسی برای بیمار',
-                },
-              },
-              required: [
-                'name',
-                'value',
-                'unit',
-                'reference_range',
-                'status',
-                'explanation_fa',
-              ],
-            },
-          },
-        },
-        required: [
-          'test_type',
-          'summary_fa',
-          'health_rating',
-          'tag_items',
-          'possible_reasons',
-          'factors',
-        ],
-      },
-    },
-  });
+interface RawTrisomyJson {
+  is_cfdna_report?: boolean;
+  test_type?: string;
+  test_categories?: string[];
+  fetal_fraction_percent?: number | string | null;
+  fetal_sex?: string | null;
+  main_results?: Array<{
+    condition?: string;
+    disease_name?: string | null;
+    risk_category_raw?: string | null;
+    risk_category?: string;
+    numeric_risk?: string | null;
+    explanation_fa?: string | null;
+  }>;
+  additional_results?: Array<{
+    condition?: string;
+    risk_category_raw?: string | null;
+    risk_category?: string;
+    explanation_fa?: string | null;
+  }>;
+  unreadable_fields?: string[];
+  notes?: string[];
+  summary_fa?: string;
+  possible_reasons?: string[];
+}
 
-  const raw = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(raw) as {
-    test_type: string;
-    suggested_category?: string;
-    summary_fa: string;
-    health_rating: { score: number; label: string; reasoning: string };
-    tag_items: Array<{ category: string; label: string }>;
-    possible_reasons: string[];
-    factors: Array<{
-      name: string;
-      value: string;
-      unit: string;
-      reference_range: string;
-      status: string;
-      explanation_fa: string;
-    }>;
-  };
+function normalizeRiskCategory(raw: unknown): TrisomyRiskCategory {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'low_risk' || val === 'low risk' || val === 'کم‌خطر' || val === 'کم خطر') {
+    return 'low_risk';
+  }
+  if (val === 'high_risk' || val === 'high risk' || val === 'پرخطر' || val === 'پر خطر') {
+    return 'high_risk';
+  }
+  return 'unclear';
+}
 
-  const tags: Record<string, HealthLabel> = {};
-  for (const item of parsed.tag_items || []) {
-    if (item.category) {
-      tags[item.category] = normalizeHealthLabel(item.label);
-    }
+function normalizeFetalSex(raw: unknown): 'Female' | 'Male' | null {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'female' || val === 'xx' || val === 'دختر') return 'Female';
+  if (val === 'male' || val === 'xy' || val === 'پسر') return 'Male';
+  return null;
+}
+
+function riskToFactorStatus(risk: TrisomyRiskCategory): FactorStatus {
+  if (risk === 'low_risk') return 'نرمال';
+  if (risk === 'high_risk') return 'بالا';
+  return 'ناشناخت';
+}
+
+function riskToHealthLabel(risk: TrisomyRiskCategory): HealthLabel {
+  if (risk === 'low_risk') return 'عالی';
+  if (risk === 'high_risk') return 'ضعیف';
+  return 'متوسط';
+}
+
+function defaultRiskExplanationFa(
+  condition: string,
+  risk: TrisomyRiskCategory,
+  rawRisk: string | null,
+  numericRisk: string | null
+): string {
+  const rawPart = rawRisk ? ` («${rawRisk}»)` : '';
+  const numPart = numericRisk ? ` با ریسک عددی ${numericRisk}` : '';
+  if (risk === 'low_risk') {
+    return `نتیجه ${condition} در برگه آزمایش به‌صورت کم‌خطر${rawPart}${numPart} ثبت شده است و نیازمند مرور روتین با پزشک معالج است.`;
+  }
+  if (risk === 'high_risk') {
+    return `نتیجه ${condition} در برگه غربالگری به‌صورت پرخطر${rawPart}${numPart} گزارش شده است؛ غربالگری تشخیص قطعی نیست و مشاوره تخصصی زنان یا ژنتیک توصیه می‌شود.`;
+  }
+  return `وضعیت ${condition} در برگه استخراج‌شده نامشخص یا نیازمند بررسی مجدد${rawPart} ثبت شده است؛ لطفاً برگه اصلی را با پزشک خود بررسی کنید.`;
+}
+
+function normalizeTrisomyResult(
+  parsed: RawTrisomyJson,
+  job: AnalysisJob
+): AiAnalysisResult {
+  if (parsed.is_cfdna_report === false) {
+    throw new Error(
+      'متن استخراج‌شده مربوط به گزارش معتبر غربالگری بارداری و تریزومی نیست. لطفاً تصویر واضح برگه آزمایش را بارگذاری کنید.'
+    );
   }
 
-  const clampedScore = Math.max(
-    1,
-    Math.min(10, Math.round(Number(parsed.health_rating?.score || 5)))
+  const rawFetalFraction = parsed.fetal_fraction_percent;
+  const fetalFraction =
+    typeof rawFetalFraction === 'number' && Number.isFinite(rawFetalFraction)
+      ? rawFetalFraction
+      : typeof rawFetalFraction === 'string' && rawFetalFraction.trim()
+        ? Number.parseFloat(rawFetalFraction)
+        : null;
+  const cleanFetalFraction =
+    fetalFraction !== null && Number.isFinite(fetalFraction)
+      ? Math.round(fetalFraction * 100) / 100
+      : null;
+
+  const fetalSex = normalizeFetalSex(parsed.fetal_sex);
+
+  const mainResults: TrisomyMainResult[] = (parsed.main_results || []).map(
+    (item) => {
+      const condition = String(item.condition || '').trim() || 'شاخص غربالگری';
+      const risk = normalizeRiskCategory(
+        item.risk_category || item.risk_category_raw
+      );
+      const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
+      const numRisk = item.numeric_risk ? String(item.numeric_risk) : null;
+      return {
+        condition,
+        disease_name: item.disease_name ? String(item.disease_name) : null,
+        risk_category_raw: rawRisk,
+        risk_category: risk,
+        numeric_risk: numRisk,
+        explanation_fa: item.explanation_fa
+          ? String(item.explanation_fa)
+          : defaultRiskExplanationFa(condition, risk, rawRisk, numRisk),
+      };
+    }
   );
 
-  const suggestedCategory: TestCategory = (
-    LAB_CATEGORIES as readonly string[]
-  ).includes(parsed.suggested_category || '')
-    ? (parsed.suggested_category as TestCategory)
-    : 'چک‌آپ کامل';
+  const additionalResults: TrisomyAdditionalResult[] = (
+    parsed.additional_results || []
+  ).map((item) => {
+    const condition = String(item.condition || '').trim() || 'مورد تکمیلی';
+    const risk = normalizeRiskCategory(
+      item.risk_category || item.risk_category_raw
+    );
+    const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
+    return {
+      condition,
+      risk_category_raw: rawRisk,
+      risk_category: risk,
+      explanation_fa: item.explanation_fa
+        ? String(item.explanation_fa)
+        : defaultRiskExplanationFa(condition, risk, rawRisk, null),
+    };
+  });
+
+  const unreadableFields = (parsed.unreadable_fields || [])
+    .filter(Boolean)
+    .map(String);
+  const notes = (parsed.notes || []).filter(Boolean).map(String);
+
+  const trisomyDetails: TrisomyDetails = {
+    is_cfdna_report: true,
+    fetal_fraction_percent: cleanFetalFraction,
+    fetal_sex: fetalSex,
+    main_results: mainResults,
+    additional_results: additionalResults,
+    unreadable_fields: unreadableFields,
+    notes,
+  };
+
+  // Downstream deterministic computation (Rule 4)
+  const allRisks = [...mainResults, ...additionalResults].map(
+    (r) => r.risk_category
+  );
+  const highCount = allRisks.filter((r) => r === 'high_risk').length;
+  const unclearCount = allRisks.filter((r) => r === 'unclear').length;
+  const lowFetalFraction =
+    cleanFetalFraction !== null && cleanFetalFraction < 4.0;
+
+  let score = 10;
+  let label: HealthLabel = 'عالی';
+  let reasoning =
+    'تمام موارد استخراج‌شده از برگه در محدوده کم‌خطر گزارش شده‌اند.';
+
+  if (highCount > 0) {
+    score = 2;
+    label = 'ضعیف';
+    reasoning = `در برگه آزمایش ${highCount} مورد با دسته‌بندی «پرخطر» ثبت شده است؛ این نتیجه صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است.`;
+  } else if (unclearCount > 0 || unreadableFields.length > 0 || lowFetalFraction) {
+    score = 5;
+    label = 'متوسط';
+    reasoning = lowFetalFraction
+      ? 'کسر جنینی (Fetal Fraction) پایین‌تر از ۴٪ گزارش شده و ممکن است نیازمند بررسی یا نمونه‌گیری مجدد باشد.'
+      : 'بخشی از فیلدهای برگه نامشخص یا ناخوانا است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد.';
+  } else if (notes.length > 0) {
+    score = 9;
+    label = 'عالی';
+    reasoning =
+      'نتایج اصلی آزمایش کم‌خطر گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است.';
+  }
+
+  const tags: Record<string, HealthLabel> = {};
+  for (const row of mainResults.slice(0, 4)) {
+    tags[row.condition] = riskToHealthLabel(row.risk_category);
+  }
+  if (cleanFetalFraction !== null) {
+    tags['کسر جنینی'] = lowFetalFraction ? 'متوسط' : 'عالی';
+  }
+
+  const factors: LabFactor[] = [];
+  if (cleanFetalFraction !== null) {
+    factors.push({
+      name: 'Fetal Fraction (cfDNA)',
+      value: String(cleanFetalFraction),
+      unit: '%',
+      reference_range: '>= 4.0 %',
+      reference_min: 4.0,
+      reference_max: 100,
+      status: lowFetalFraction ? 'پایین' : 'نرمال',
+      clinical_significance: lowFetalFraction ? 'mild' : 'normal',
+      explanation_fa: lowFetalFraction
+        ? 'درصد DNA آزاد جنینی کمتر از ۴ درصد است که می‌تواند دقت غربالگری را کاهش دهد.'
+        : 'درصد DNA آزاد جنینی در خون مادر در سطح کافی برای تفسیر برگه گزارش شده است.',
+    });
+  }
+
+  for (const row of mainResults) {
+    const labelWithDisease = row.disease_name
+      ? `${row.condition} (${row.disease_name})`
+      : row.condition;
+    factors.push({
+      name: labelWithDisease,
+      value: row.numeric_risk || row.risk_category_raw || row.risk_category,
+      unit: '',
+      reference_range: row.risk_category_raw || 'Low risk',
+      status: riskToFactorStatus(row.risk_category),
+      clinical_significance:
+        row.risk_category === 'high_risk'
+          ? 'major'
+          : row.risk_category === 'unclear'
+            ? 'borderline'
+            : 'normal',
+      explanation_fa:
+        row.explanation_fa ||
+        defaultRiskExplanationFa(
+          labelWithDisease,
+          row.risk_category,
+          row.risk_category_raw,
+          row.numeric_risk
+        ),
+    });
+  }
+
+  for (const row of additionalResults) {
+    factors.push({
+      name: `${row.condition} (بررسی تکمیلی)`,
+      value: row.risk_category_raw || row.risk_category,
+      unit: '',
+      reference_range: row.risk_category_raw || 'Low risk',
+      status: riskToFactorStatus(row.risk_category),
+      clinical_significance:
+        row.risk_category === 'high_risk'
+          ? 'major'
+          : row.risk_category === 'unclear'
+            ? 'borderline'
+            : 'normal',
+      explanation_fa:
+        row.explanation_fa ||
+        defaultRiskExplanationFa(
+          row.condition,
+          row.risk_category,
+          row.risk_category_raw,
+          null
+        ),
+    });
+  }
+
+  if (fetalSex) {
+    factors.push({
+      name: 'Fetal Sex (جنسیت جنین)',
+      value: fetalSex === 'Female' ? 'Female (دختر)' : 'Male (پسر)',
+      unit: '',
+      reference_range: 'گزارش برگه',
+      status: 'نرمال',
+      clinical_significance: 'normal',
+      explanation_fa: `جنسیت درج‌شده در گزارش برگه آزمایش «${
+        fetalSex === 'Female' ? 'دختر' : 'پسر'
+      }» است.`,
+    });
+  }
+
+  const fallbackSummary =
+    highCount > 0
+      ? `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} ${highCount} مورد با دسته‌بندی «پرخطر» استخراج شده است. آزمایش غربالگری تشخیص قطعی نیست و لازم است برگه اصلی توسط متخصص زنان یا ژنتیک بررسی شود.`
+      : `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} تمام شاخص‌های اصلی استخراج‌شده در محدوده کم‌خطر گزارش شده‌اند. نتیجه غربالگری برآورد ریسک است و تفسیر نهایی با نظر پزشک معالج انجام می‌شود.`;
 
   return {
-    test_type: parsed.test_type || 'آزمایش پزشکی',
-    suggested_category: suggestedCategory,
-    summary_fa: parsed.summary_fa || '',
+    test_type:
+      parsed.test_type ||
+      job.trisomy_type ||
+      'غربالگری بارداری و تریزومی (cfDNA)',
+    suggested_category: 'غربالگری بارداری و تریزومی',
+    test_categories: Array.isArray(parsed.test_categories)
+      ? parsed.test_categories.filter(Boolean).map(String)
+      : ['غربالگری تریزومی'],
+    summary_fa: parsed.summary_fa?.trim() || fallbackSummary,
     health_rating: {
-      score: clampedScore,
-      label: normalizeHealthLabel(parsed.health_rating?.label || 'متوسط'),
-      reasoning: parsed.health_rating?.reasoning || '',
+      score,
+      label,
+      reasoning,
     },
     tags,
-    possible_reasons: (parsed.possible_reasons || []).slice(0, 3),
-    factors: (parsed.factors || []).map((f) => ({
-      name: f.name || '',
-      value: String(f.value ?? ''),
-      unit: f.unit || '',
-      reference_range: f.reference_range || '',
-      status: normalizeFactorStatus(f.status),
-      explanation_fa: f.explanation_fa || '',
-    })),
+    possible_reasons:
+      Array.isArray(parsed.possible_reasons) && parsed.possible_reasons.length > 0
+        ? parsed.possible_reasons.slice(0, 3).map(String)
+        : [
+            'غربالگری غیرتهاجمی ناهنجاری‌های کروموزومی جنین در دوران بارداری',
+            'بررسی ریسک تریزومی‌های ۲۱، ۱۸ و ۱۳ مطابق گزارش آزمایشگاه',
+            'ارزیابی شاخص‌های جنینی جهت پیگیری روتین بارداری زیر نظر پزشک',
+          ],
+    factors,
+    trisomy_details: trisomyDetails,
   };
+}
+
+async function callOpenAiJsonCompletion(
+  promptText: string,
+  settings: LlmSettings,
+  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.'
+): Promise<unknown> {
+  const { baseUrl, apiKey, analysisModel } = resolveProviderCredentials(settings);
+
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    Math.max(10, settings.timeoutSeconds) * 1000
+  );
+
+  try {
+    const res = await fetch(buildOpenAiEndpoint(baseUrl, '/chat/completions'), {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: analysisModel,
+        temperature: settings.temperature,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: promptText },
+        ],
+        response_format: { type: 'json_object' },
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error('پاسخ معتبری از مدل دریافت نشد.');
+    }
+
+    return JSON.parse(stripJsonFences(content));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function analyzeWithOpenAiCompatibleEndpoint(
+  promptText: string,
+  settings: LlmSettings,
+  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.'
+): Promise<AiAnalysisResult> {
+  const parsed = (await callOpenAiJsonCompletion(
+    promptText,
+    settings,
+    systemInstruction
+  )) as RawParsedAiJson;
+  return normalizeParsedAiResult(parsed);
+}
+
+function handlePipelineError(
+  jobId: string,
+  err: unknown,
+  broadcast: BroadcastFn
+): void {
+  const rawMsg =
+    err instanceof Error ? err.message : 'خطای غیرمنتظره در پردازش آزمایش';
+  let friendlyMsg = rawMsg;
+  if (
+    rawMsg.includes('API_KEY_INVALID') ||
+    rawMsg.includes('401') ||
+    rawMsg.includes('403')
+  ) {
+    friendlyMsg =
+      'کلید دسترسی سرویس هوش مصنوعی یا OCR معتبر نیست. لطفاً متغیر محیطی مربوطه روی سرور را بررسی کنید.';
+  } else if (
+    rawMsg.includes('429') ||
+    rawMsg.includes('RESOURCE_EXHAUSTED')
+  ) {
+    friendlyMsg =
+      'سهمیه درخواست سرویس موقتاً تکمیل شده است. لطفاً کمی بعد دوباره تلاش کنید.';
+  } else if (rawMsg.includes('AbortError')) {
+    friendlyMsg =
+      'زمان انتظار پاسخ از سرور به پایان رسید (Timeout).';
+  }
+
+  const failedJob = updateJobRecord(jobId, (prev) => ({
+    ...prev,
+    status: 'failed',
+    stage: 'failed',
+    error_message: friendlyMsg,
+  }));
+
+  if (failedJob) {
+    broadcast(jobId, {
+      type: 'job:failed',
+      job: failedJob,
+      message: friendlyMsg,
+    });
+  }
+}
+
+async function executeAiAnalysisPhase(
+  jobId: string,
+  settings: LlmSettings,
+  broadcast: BroadcastFn
+): Promise<void> {
+  const current = getJob(jobId);
+  if (!current) return;
+
+  const combinedOcrText = (current.ocr_text || '').trim();
+  if (!combinedOcrText) {
+    throw new Error(
+      'متن استخراج‌شده خالی است. لطفاً پیش از تحلیل متن آزمایش را وارد یا اصلاح کنید.'
+    );
+  }
+
+  // Step 1: Validating data
+  let job = updateJobRecord(jobId, (prev) => ({
+    ...prev,
+    status: 'processing',
+    stage: 'ai_validating',
+    progress: 60,
+    error_message: null,
+  }))!;
+  broadcast(jobId, {
+    type: 'ai:step',
+    job,
+    message: 'اعتبارسنجی داده‌ها و ساختار متن استخراج‌شده...',
+  });
+
+  await new Promise((r) => setTimeout(r, 350));
+
+  // Step 2: Matching reference ranges
+  job = updateJobRecord(jobId, (prev) => ({
+    ...prev,
+    stage: 'ai_matching',
+    progress: 75,
+  }))!;
+  broadcast(jobId, {
+    type: 'ai:step',
+    job,
+    message: 'تطبیق مقادیر با محدوده مرجع آزمایشگاهی...',
+  });
+
+  await new Promise((r) => setTimeout(r, 350));
+
+  // Step 3: Generating clinical insights
+  job = updateJobRecord(jobId, (prev) => ({
+    ...prev,
+    stage: 'ai_insights',
+    progress: 88,
+  }))!;
+  broadcast(jobId, {
+    type: 'ai:step',
+    job,
+    message: 'تولید تحلیل هوشمند و توضیحات ساده به زبان فارسی...',
+  });
+
+  const isTrisomyJob =
+    job.category === 'غربالگری بارداری و تریزومی' ||
+    Boolean(job.trisomy_type);
+
+  let aiResult: AiAnalysisResult;
+  if (isTrisomyJob) {
+    const trisomyPrompt = renderTrisomyPromptTemplate(
+      settings.trisomyPrompt,
+      {
+        title: job.title,
+        trisomyType: job.trisomy_type,
+        ocrText: combinedOcrText,
+      }
+    );
+    const rawTrisomyJson = (await callOpenAiJsonCompletion(
+      trisomyPrompt,
+      settings,
+      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Do not diagnose or add overall scores.'
+    )) as RawTrisomyJson;
+    aiResult = normalizeTrisomyResult(rawTrisomyJson, job);
+  } else {
+    const generalPrompt = renderGeneralPromptTemplate(
+      settings.generalPrompt,
+      {
+        title: job.title,
+        category: job.category,
+        patientInfo: job.patient_context,
+        labText: combinedOcrText,
+      }
+    );
+
+    aiResult = await analyzeWithOpenAiCompatibleEndpoint(
+      generalPrompt,
+      settings
+    );
+  }
+
+  const dartScore = Math.round((aiResult.health_rating.score / 2) * 10) / 10;
+
+  job = updateJobRecord(jobId, (prev) => ({
+    ...prev,
+    status: 'done',
+    stage: 'done',
+    progress: 100,
+    category:
+      prev.category_auto && aiResult.suggested_category
+        ? aiResult.suggested_category
+        : prev.category,
+    ai_result: aiResult,
+    dart_health_score: dartScore,
+    error_message: null,
+  }))!;
+
+  broadcast(jobId, { type: 'job:done', job });
 }
 
 export async function runAnalysisPipeline(
@@ -438,10 +719,10 @@ export async function runAnalysisPipeline(
     const initial = getJob(jobId);
     if (!initial) return;
 
-    const ai = getGeminiClient();
-
+    const settings = getLlmSettings();
     const hasImagePages = initial.pages.length > 0;
     const preExistingOcr = initial.ocr_text?.trim() || '';
+    const ocrEngineLabel = getOcrEngineLabelFa(settings);
 
     let job = updateJobRecord(jobId, (prev) => ({
       ...prev,
@@ -450,6 +731,7 @@ export async function runAnalysisPipeline(
       progress: hasImagePages ? 10 : 60,
       current_page: 1,
       error_message: null,
+      ocr_engine_label: ocrEngineLabel,
       ocr_text: hasImagePages ? '' : prev.ocr_text,
       ai_result: null,
       dart_health_score: null,
@@ -463,12 +745,13 @@ export async function runAnalysisPipeline(
 
     broadcast(jobId, { type: 'job:snapshot', job });
 
+    if (!hasImagePages && preExistingOcr) {
+      await executeAiAnalysisPhase(jobId, settings, broadcast);
+      return;
+    }
+
     const extractedChunks: string[] = [];
     const totalPages = job.pages.length;
-
-    if (!hasImagePages && preExistingOcr) {
-      extractedChunks.push(preExistingOcr);
-    }
 
     for (let i = 0; i < totalPages; i++) {
       const pageNum = i + 1;
@@ -487,7 +770,7 @@ export async function runAnalysisPipeline(
         type: 'ocr:page_started',
         job,
         pageNumber: pageNum,
-        message: `صفحه ${pageNum} از ${totalPages} — در حال استخراج متن...`,
+        message: `صفحه ${pageNum} از ${totalPages} — استخراج با ${ocrEngineLabel}...`,
       });
 
       const filePath = path.join(UPLOADS_DIR, pageObj.filename);
@@ -513,10 +796,20 @@ export async function runAnalysisPipeline(
         continue;
       }
 
-      const ocrResult = await extractPageOcr(ai, filePath, pageObj.mimeType);
+      const ocrResult = await extractPageOcrWithEngine(
+        filePath,
+        pageObj.mimeType,
+        settings
+      );
+
+      const failsQualityGate =
+        settings.skipBlurryPages &&
+        (ocrResult.isBlurryOrUnreadable ||
+          ocrResult.qualityScore < settings.minOcrQuality);
+
       const isInvalid =
         !ocrResult.isLabReport ||
-        ocrResult.isBlurryOrUnreadable ||
+        failsQualityGate ||
         !ocrResult.extractedText.trim();
 
       if (isInvalid) {
@@ -535,6 +828,7 @@ export async function runAnalysisPipeline(
                   ...p,
                   status: 'skipped',
                   qualityScore: ocrResult.qualityScore,
+                  ocrText: ocrResult.extractedText.trim() || undefined,
                   skipReasonFa: reason,
                 }
               : p
@@ -547,7 +841,9 @@ export async function runAnalysisPipeline(
           message: reason,
         });
       } else {
-        extractedChunks.push(`--- صفحه ${pageNum} ---\n${ocrResult.extractedText.trim()}`);
+        extractedChunks.push(
+          `--- صفحه ${pageNum} ---\n${ocrResult.extractedText.trim()}`
+        );
         job = updateJobRecord(jobId, (prev) => ({
           ...prev,
           progress: Math.round(10 + ((i + 1) / Math.max(1, totalPages)) * 40),
@@ -570,100 +866,43 @@ export async function runAnalysisPipeline(
       }
     }
 
-    if (extractedChunks.length === 0) {
-      throw new Error(
-        'هیچ صفحه معتبر آزمایشگاهی در تصاویر ارسالی یافت نشد. لطفاً تصاویر واضح‌تری از برگه آزمایش بارگذاری کنید.'
-      );
-    }
-
     const combinedOcrText = extractedChunks.join('\n\n');
 
-    // Step 1: Validating data
+    // Pause for human-in-the-loop verification & editing before LLM analysis
     job = updateJobRecord(jobId, (prev) => ({
       ...prev,
-      stage: 'ai_validating',
-      progress: 60,
+      status: 'processing',
+      stage: 'ocr_review',
+      progress: 55,
       ocr_text: combinedOcrText,
-    }))!;
-    broadcast(jobId, {
-      type: 'ai:step',
-      job,
-      message: 'اعتبارسنجی داده‌ها و ساختار متن استخراج‌شده...',
-    });
-
-    await new Promise((r) => setTimeout(r, 450));
-
-    // Step 2: Matching reference ranges
-    job = updateJobRecord(jobId, (prev) => ({
-      ...prev,
-      stage: 'ai_matching',
-      progress: 75,
-    }))!;
-    broadcast(jobId, {
-      type: 'ai:step',
-      job,
-      message: 'تطبیق مقادیر با محدوده مرجع آزمایشگاهی...',
-    });
-
-    await new Promise((r) => setTimeout(r, 450));
-
-    // Step 3: Generating clinical insights
-    job = updateJobRecord(jobId, (prev) => ({
-      ...prev,
-      stage: 'ai_insights',
-      progress: 88,
-    }))!;
-    broadcast(jobId, {
-      type: 'ai:step',
-      job,
-      message: 'تولید تحلیل هوشمند و توضیحات ساده به زبان فارسی...',
-    });
-
-    const aiResult = process.env.LLM_BASE_URL
-      ? await analyzeWithLocalOpenAiEndpoint(combinedOcrText, job.title, job.trisomy_type)
-      : await analyzeWithGemini(ai, combinedOcrText, job.title, job.trisomy_type);
-
-    const dartScore = Math.round((aiResult.health_rating.score / 2) * 10) / 10;
-
-    job = updateJobRecord(jobId, (prev) => ({
-      ...prev,
-      status: 'done',
-      stage: 'done',
-      progress: 100,
-      category:
-        prev.category_auto && aiResult.suggested_category
-          ? aiResult.suggested_category
-          : prev.category,
-      ai_result: aiResult,
-      dart_health_score: dartScore,
+      ocr_engine_label: ocrEngineLabel,
       error_message: null,
     }))!;
 
-    broadcast(jobId, { type: 'job:done', job });
+    broadcast(jobId, {
+      type: 'ocr:review_ready',
+      job,
+      message: 'استخراج متن تکمیل شد. لطفاً متن را بررسی و در صورت نیاز اصلاح کنید.',
+    });
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'خطای غیرمنتظره در پردازش آزمایش';
-    let friendlyMsg = rawMsg;
-    if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('403') || rawMsg.includes('400')) {
-      friendlyMsg =
-        'کلید دسترسی هوش مصنوعی معتبر نیست. لطفاً کلید GEMINI_API_KEY را در تنظیمات بررسی کنید.';
-    } else if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')) {
-      friendlyMsg = 'سهمیه درخواست هوش مصنوعی موقتاً تکمیل شده است. لطفاً کمی بعد دوباره تلاش کنید.';
-    }
+    handlePipelineError(jobId, err, broadcast);
+  } finally {
+    activeRuns.delete(jobId);
+  }
+}
 
-    const failedJob = updateJobRecord(jobId, (prev) => ({
-      ...prev,
-      status: 'failed',
-      stage: 'failed',
-      error_message: friendlyMsg,
-    }));
+export async function runAiAnalysisPipeline(
+  jobId: string,
+  broadcast: BroadcastFn
+): Promise<void> {
+  if (activeRuns.has(jobId)) return;
+  activeRuns.add(jobId);
 
-    if (failedJob) {
-      broadcast(jobId, {
-        type: 'job:failed',
-        job: failedJob,
-        message: friendlyMsg,
-      });
-    }
+  try {
+    const settings = getLlmSettings();
+    await executeAiAnalysisPhase(jobId, settings, broadcast);
+  } catch (err) {
+    handlePipelineError(jobId, err, broadcast);
   } finally {
     activeRuns.delete(jobId);
   }

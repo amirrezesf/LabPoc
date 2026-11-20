@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Cpu,
+  FileEdit,
   Loader2,
   RotateCcw,
 } from 'lucide-react';
@@ -13,6 +14,7 @@ import { toPersianDigits } from '../utils/formatters';
 interface AiAnalysisScreenProps {
   job: AnalysisJob;
   onRetry: () => void;
+  onEditOcr?: () => void;
   onBackToDashboard: () => void;
 }
 
@@ -56,6 +58,7 @@ function getStepOrder(stage: PipelineStage): number {
 export function AiAnalysisScreen({
   job,
   onRetry,
+  onEditOcr,
   onBackToDashboard,
 }: AiAnalysisScreenProps) {
   const isFailed = job.status === 'failed';
@@ -84,6 +87,15 @@ export function AiAnalysisScreen({
             >
               تلاش مجدد
             </Button>
+            {onEditOcr && Boolean(job.ocr_text?.trim() || job.pages.length > 0) && (
+              <Button
+                variant="glass"
+                icon={<FileEdit className="h-4 w-4" aria-hidden="true" />}
+                onClick={onEditOcr}
+              >
+                بازبینی و ویرایش متن OCR
+              </Button>
+            )}
             <Button variant="glass" onClick={onBackToDashboard}>
               بازگشت به داشبورد
             </Button>

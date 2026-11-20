@@ -7,6 +7,7 @@ export type JobStatus = 'pending' | 'processing' | 'done' | 'failed';
 export type PipelineStage =
   | 'queued'
   | 'ocr'
+  | 'ocr_review'
   | 'ai_validating'
   | 'ai_matching'
   | 'ai_insights'
@@ -31,7 +32,10 @@ export interface LabFactor {
   value: string;
   unit: string;
   reference_range: string;
+  reference_min?: number | null;
+  reference_max?: number | null;
   status: FactorStatus;
+  clinical_significance?: string;
   explanation_fa: string;
 }
 
@@ -65,14 +69,44 @@ export const TRISOMY_TEST_TYPES = [
 
 export type TrisomyTestType = (typeof TRISOMY_TEST_TYPES)[number];
 
+export type TrisomyRiskCategory = 'low_risk' | 'high_risk' | 'unclear';
+
+export interface TrisomyMainResult {
+  condition: string;
+  disease_name: string | null;
+  risk_category_raw: string | null;
+  risk_category: TrisomyRiskCategory;
+  numeric_risk: string | null;
+  explanation_fa?: string | null;
+}
+
+export interface TrisomyAdditionalResult {
+  condition: string;
+  risk_category_raw: string | null;
+  risk_category: TrisomyRiskCategory;
+  explanation_fa?: string | null;
+}
+
+export interface TrisomyDetails {
+  is_cfdna_report: boolean;
+  fetal_fraction_percent: number | null;
+  fetal_sex: 'Female' | 'Male' | null;
+  main_results: TrisomyMainResult[];
+  additional_results: TrisomyAdditionalResult[];
+  unreadable_fields: string[];
+  notes: string[];
+}
+
 export interface AiAnalysisResult {
   test_type: string;
   suggested_category?: TestCategory;
+  test_categories?: string[];
   factors: LabFactor[];
   summary_fa: string;
   health_rating: HealthRating;
   tags: Record<string, HealthLabel>;
   possible_reasons: string[];
+  trisomy_details?: TrisomyDetails;
 }
 
 export interface AnalysisJob {
@@ -81,6 +115,7 @@ export interface AnalysisJob {
   category: TestCategory;
   category_auto?: boolean;
   trisomy_type?: TrisomyTestType;
+  patient_context?: string;
   status: JobStatus;
   stage: PipelineStage;
   progress: number;
@@ -88,6 +123,7 @@ export interface AnalysisJob {
   page_count: number;
   pages: PageArtifact[];
   ocr_text: string;
+  ocr_engine_label?: string;
   ai_result: AiAnalysisResult | null;
   dart_health_score: number | null;
   error_message: string | null;
@@ -108,6 +144,7 @@ export interface JobWsEvent {
     | 'ocr:page_started'
     | 'ocr:page_completed'
     | 'ocr:page_skipped'
+    | 'ocr:review_ready'
     | 'ai:step'
     | 'job:done'
     | 'job:failed';
@@ -120,4 +157,88 @@ export interface QueueWsEvent {
   type: 'queue:snapshot' | JobWsEvent['type'];
   jobs?: AnalysisJob[];
   job?: AnalysisJob;
+}
+
+export type LlmProviderMode = 'openai' | 'openrouter' | 'openai_compatible';
+
+export type OcrEngineMode =
+  | 'azure_doc_intel'
+  | 'google_vision'
+  | 'paddle_easy_ocr'
+  | 'vision_llm';
+
+export type LocalOcrBackend = 'paddleocr' | 'easyocr';
+export type AzureDocModelId = 'prebuilt-layout' | 'prebuilt-read';
+export type AzureDocOutputFormat = 'markdown' | 'text';
+export type GoogleVisionFeatureType = 'DOCUMENT_TEXT_DETECTION' | 'TEXT_DETECTION';
+
+export interface LlmSettings {
+  // OCR Engine Settings
+  ocrEngine: OcrEngineMode;
+  azureDocEndpoint: string;
+  azureDocModelId: AzureDocModelId;
+  azureDocApiVersion: string;
+  azureDocOutputFormat: AzureDocOutputFormat;
+  azureDocLocale: string;
+  azureDocKeyEnvVar: string;
+  googleVisionEndpoint: string;
+  googleVisionFeature: GoogleVisionFeatureType;
+  googleVisionLanguageHints: string;
+  googleVisionReconstructLines: boolean;
+  googleVisionKeyEnvVar: string;
+  localOcrEngine: LocalOcrBackend;
+  localOcrUrl: string;
+  localOcrLanguages: string;
+  localOcrUseTableStructure: boolean;
+  localOcrReconstructLines: boolean;
+  localOcrUseGpu: boolean;
+  localOcrKeyEnvVar: string;
+
+  // LLM Provider Settings
+  provider: LlmProviderMode;
+  llmBaseUrl: string;
+  ocrModel: string;
+  llmModel: string;
+  apiKeyEnvVar: string;
+  temperature: number;
+  timeoutSeconds: number;
+  skipBlurryPages: boolean;
+  minOcrQuality: number;
+  generalPrompt: string;
+  trisomyPrompt: string;
+  updatedAt: string;
+}
+
+export interface ServerEnvStatus {
+  customEnvConfigured: boolean;
+  activeEnvVarName: string;
+  azureKeyConfigured: boolean;
+  azureEnvVarName: string;
+  googleVisionKeyConfigured: boolean;
+  googleVisionEnvVarName: string;
+  localOcrKeyConfigured: boolean;
+  localOcrEnvVarName: string;
+}
+
+export interface SettingsResponse {
+  settings: LlmSettings;
+  envStatus: ServerEnvStatus;
+  defaultGeneralPrompt: string;
+  defaultTrisomyPrompt: string;
+}
+
+export interface TestConnectionResponse {
+  ok: boolean;
+  provider: LlmProviderMode;
+  model: string;
+  latencyMs?: number;
+  message: string;
+}
+
+export interface TestOcrResponse {
+  ok: boolean;
+  ocrEngine: OcrEngineMode;
+  detail?: string;
+  latencyMs?: number;
+  message: string;
 }

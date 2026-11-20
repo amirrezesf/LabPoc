@@ -25,6 +25,8 @@
   --lg-segment-lens: rgba(255, 255, 255, 0.78);
   --lg-segment-label: #0f172a;
   --lg-destructive: #dc2626;
+  --lg-on: #0f766e;
+  --lg-track: rgba(15, 23, 42, 0.24);
   --lg-blur: 16px;
 }
 

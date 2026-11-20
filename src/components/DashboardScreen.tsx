@@ -345,9 +345,11 @@ export function DashboardScreen({
                       {/* Focal Point 2: Single-line test type */}
                       <p className="mt-3 text-xs text-slate-600 line-clamp-1">
                         {job.ai_result?.test_type ||
-                          (job.status === 'processing' || job.status === 'pending'
-                            ? 'در حال استخراج و تحلیل هوشمند...'
-                            : 'گزارش آزمایش پزشکی')}
+                          (job.stage === 'ocr_review'
+                            ? 'متن OCR استخراج شد — منتظر تایید و ویرایش شما'
+                            : job.status === 'processing' || job.status === 'pending'
+                              ? 'در حال استخراج و تحلیل هوشمند...'
+                              : 'گزارش آزمایش پزشکی')}
                       </p>
                     </div>
 
@@ -365,6 +367,11 @@ export function DashboardScreen({
                     ) : job.status === 'failed' ? (
                       <span className="font-semibold text-rose-700">
                         ✖ خطا در پردازش
+                      </span>
+                    ) : job.stage === 'ocr_review' ? (
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
+                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>● منتظر تایید متن OCR</span>
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 font-semibold text-teal-800 tabular-nums">

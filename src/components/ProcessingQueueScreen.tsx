@@ -28,13 +28,14 @@ interface ProcessingQueueScreenProps {
 }
 
 const FLOW_STEPS: Array<{
-  id: 'queued' | 'ocr' | 'ai' | 'done';
+  id: 'queued' | 'ocr' | 'ocr_review' | 'ai' | 'done';
   label: string;
 }> = [
   { id: 'queued', label: '۱. دریافت تصاویر' },
-  { id: 'ocr', label: '۲. استخراج متن (OCR)' },
-  { id: 'ai', label: '۳. تحلیل هوشمند' },
-  { id: 'done', label: '۴. آماده مشاهده' },
+  { id: 'ocr', label: '۲. استخراج OCR' },
+  { id: 'ocr_review', label: '۳. تایید کاربر' },
+  { id: 'ai', label: '۴. تحلیل هوشمند' },
+  { id: 'done', label: '۵. آماده مشاهده' },
 ];
 
 function getStageRank(stage: PipelineStage): number {
@@ -43,12 +44,14 @@ function getStageRank(stage: PipelineStage): number {
       return 0;
     case 'ocr':
       return 1;
+    case 'ocr_review':
+      return 2;
     case 'ai_validating':
     case 'ai_matching':
     case 'ai_insights':
-      return 2;
-    case 'done':
       return 3;
+    case 'done':
+      return 4;
     case 'failed':
       return -1;
   }
@@ -63,6 +66,8 @@ function getStageSubtitle(job: AnalysisJob): string {
       return 'در صف انتظار پردازش';
     case 'ocr':
       return `استخراج متن صفحه ${toPersianDigits(Math.max(1, job.current_page))} از ${toPersianDigits(Math.max(1, job.page_count))}`;
+    case 'ocr_review':
+      return 'متن استخراج شد — منتظر بازبینی و تایید شما پیش از تحلیل';
     case 'ai_validating':
       return 'اعتبارسنجی داده‌های آزمایش';
     case 'ai_matching':
@@ -275,8 +280,8 @@ export function ProcessingQueueScreen({
                   />
                 </div>
 
-                {/* 4-Stage Pipeline Flow Stepper */}
-                <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {/* 5-Stage Pipeline Flow Stepper */}
+                <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
                   {FLOW_STEPS.map((step, index) => {
                     const stepDone = isDone || (!isFailed && currentRank > index);
                     const stepCurrent =
@@ -381,14 +386,18 @@ export function ProcessingQueueScreen({
 
                     {(isActive || isDone) && (
                       <Button
-                        variant="glass"
+                        variant={job.stage === 'ocr_review' ? 'filled' : 'glass'}
                         icon={
                           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                         }
                         onClick={() => onOpenJob(job)}
                         className="text-xs"
                       >
-                        {isActive ? 'نمایش زنده مراحل' : 'مشاهده گزارش'}
+                        {job.stage === 'ocr_review'
+                          ? 'بازبینی و تایید OCR'
+                          : isActive
+                            ? 'نمایش زنده مراحل'
+                            : 'مشاهده گزارش'}
                       </Button>
                     )}
                   </div>

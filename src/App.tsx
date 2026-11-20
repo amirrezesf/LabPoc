@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AddLabResultScreen } from './components/AddLabResultScreen';
+import { AdminSettingsScreen } from './components/AdminSettingsScreen';
 import { AiAnalysisScreen } from './components/AiAnalysisScreen';
 import { DashboardScreen } from './components/DashboardScreen';
 import { type FilterMode, MacSidebar } from './components/MacSidebar';
 import { OcrExtractionScreen } from './components/OcrExtractionScreen';
+import { OcrReviewScreen } from './components/OcrReviewScreen';
 import { ProcessingQueueScreen } from './components/ProcessingQueueScreen';
 import { ResultDetailScreen } from './components/ResultDetailScreen';
 import { type AppScreen, TopBar } from './components/TopBar';
@@ -20,6 +22,7 @@ import {
 function screenForJob(job: AnalysisJob): AppScreen {
   if (job.status === 'done') return 'detail';
   if (job.status === 'failed') return 'ai';
+  if (job.stage === 'ocr_review') return 'ocr_review';
   if (job.stage === 'ocr' || job.stage === 'queued') return 'ocr';
   return 'ai';
 }
@@ -60,7 +63,8 @@ export default function App() {
 
   const activeJobId = activeJob?.id ?? null;
   const shouldListenJobSocket =
-    Boolean(activeJobId) && (screen === 'ocr' || screen === 'ai');
+    Boolean(activeJobId) &&
+    (screen === 'ocr' || screen === 'ocr_review' || screen === 'ai');
 
   const shouldListenQueueSocket =
     screen === 'queue' || activeQueueCount > 0;
@@ -251,6 +255,7 @@ export default function App() {
           onSelectView={handleSidebarSelectView}
           onOpenTrisomySection={() => setScreen('trisomy')}
           onOpenQueue={() => setScreen('queue')}
+          onOpenSettings={() => setScreen('settings')}
           onNavigateHome={() => {
             setSelectedCategory('all');
             setFilterMode('all');
@@ -266,6 +271,7 @@ export default function App() {
             onNavigateDashboard={goDashboard}
             onNavigateTrisomy={() => setScreen('trisomy')}
             onNavigateQueue={() => setScreen('queue')}
+            onNavigateSettings={() => setScreen('settings')}
             onNavigateAdd={() => openAddScreen()}
           />
 
@@ -320,10 +326,26 @@ export default function App() {
               />
             )}
 
+            {screen === 'ocr_review' && activeJob && (
+              <OcrReviewScreen
+                job={activeJob}
+                onConfirmed={(updatedJob) => {
+                  setActiveJob(updatedJob);
+                  setJobs((prev) =>
+                    prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                  );
+                  setScreen('ai');
+                }}
+                onReextractOcr={(id) => void handleRetryJob(id)}
+                onBackToDashboard={goDashboard}
+              />
+            )}
+
             {screen === 'ai' && activeJob && (
               <AiAnalysisScreen
                 job={activeJob}
                 onRetry={() => handleRetryJob(activeJob.id)}
+                onEditOcr={() => setScreen('ocr_review')}
                 onBackToDashboard={goDashboard}
               />
             )}
@@ -333,9 +355,15 @@ export default function App() {
                 job={activeJob}
                 onBack={goDashboard}
                 onRetry={(id) => handleRetryJob(id)}
+                onEditOcr={(targetJob) => {
+                  setActiveJob(targetJob);
+                  setScreen('ocr_review');
+                }}
                 onDelete={(id) => handleDeleteJob(id)}
               />
             )}
+
+            {screen === 'settings' && <AdminSettingsScreen />}
           </main>
         </div>
       </div>

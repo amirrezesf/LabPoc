@@ -7,12 +7,27 @@ import multer from 'multer';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-import { runAnalysisPipeline } from './server/pipeline.ts';
+import { testOcrConnection } from './server/ocrProviders.ts';
+import {
+  runAiAnalysisPipeline,
+  runAnalysisPipeline,
+} from './server/pipeline.ts';
+import {
+  buildOpenAiEndpoint,
+  DEFAULT_GENERAL_PROMPT,
+  DEFAULT_TRISOMY_PROMPT,
+  getLlmSettings,
+  getServerEnvStatus,
+  resetGeneralPrompt,
+  resetTrisomyPrompt,
+  updateLlmSettings,
+} from './server/settingsStore.ts';
 import {
   createJobRecord,
   deleteJobRecord,
   getJob,
   listJobs,
+  updateJobRecord,
   UPLOADS_DIR,
 } from './server/store.ts';
 import {
@@ -20,6 +35,7 @@ import {
   TRISOMY_TEST_TYPES,
   type AnalysisJob,
   type JobWsEvent,
+  type LlmSettings,
   type PageArtifact,
   type TestCategory,
   type TrisomyTestType,
@@ -206,6 +222,7 @@ async function startServer() {
       (TRISOMY_TEST_TYPES as readonly string[]).includes(rawTrisomyType)
         ? (rawTrisomyType as TrisomyTestType)
         : undefined;
+    const patientContext = String(req.body?.patient_context || '').trim();
 
     const newJob: AnalysisJob = {
       id: jobId,
@@ -213,6 +230,7 @@ async function startServer() {
       category,
       category_auto: isAutoCategory,
       ...(trisomyType ? { trisomy_type: trisomyType } : {}),
+      ...(patientContext ? { patient_context: patientContext } : {}),
       status: 'pending',
       stage: 'queued',
       progress: 5,
@@ -248,6 +266,104 @@ async function startServer() {
     res.json(job);
   });
 
+  // Helper to apply user-edited OCR text (per-page or combined)
+  function applyOcrEdits(
+    jobId: string,
+    body: {
+      pages?: Array<{ pageNumber: number; ocrText?: string }>;
+      ocr_text?: string;
+    }
+  ): AnalysisJob | undefined {
+    return updateJobRecord(jobId, (prev) => {
+      let nextPages = prev.pages;
+      if (Array.isArray(body.pages) && body.pages.length > 0) {
+        const editsByPage = new Map<number, string>();
+        for (const entry of body.pages) {
+          if (typeof entry.pageNumber === 'number') {
+            editsByPage.set(entry.pageNumber, String(entry.ocrText ?? ''));
+          }
+        }
+        nextPages = prev.pages.map((p) => {
+          if (!editsByPage.has(p.pageNumber)) return p;
+          const edited = editsByPage.get(p.pageNumber)!.trim();
+          return {
+            ...p,
+            ocrText: edited,
+            status: edited ? 'extracted' : p.status,
+            skipReasonFa: edited ? undefined : p.skipReasonFa,
+          };
+        });
+      }
+
+      let combined =
+        typeof body.ocr_text === 'string' ? body.ocr_text.trim() : '';
+      if (!combined && nextPages.length > 0) {
+        combined = nextPages
+          .filter((p) => (p.ocrText || '').trim().length > 0)
+          .map((p) => `--- صفحه ${p.pageNumber} ---\n${(p.ocrText || '').trim()}`)
+          .join('\n\n');
+      }
+
+      return {
+        ...prev,
+        pages: nextPages,
+        ocr_text: combined,
+      };
+    });
+  }
+
+  // PATCH /api/jobs/:id/ocr/ (save edited OCR draft without starting LLM yet)
+  app.patch('/api/jobs/:id/ocr/', (req, res) => {
+    const existing = getJob(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+      return;
+    }
+    const updated = applyOcrEdits(existing.id, req.body || {});
+    if (!updated) {
+      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+      return;
+    }
+    broadcastToJob(updated.id, { type: 'job:snapshot', job: updated });
+    res.json({ job: updated });
+  });
+
+  // POST /api/jobs/:id/confirm-ocr/ (save edited OCR text & start LLM analysis)
+  app.post('/api/jobs/:id/confirm-ocr/', (req, res) => {
+    const existing = getJob(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const updated = applyOcrEdits(existing.id, req.body || {});
+    if (!updated || !updated.ocr_text.trim()) {
+      res.status(400).json({
+        error: 'متن استخراج‌شده خالی است. لطفاً پیش از شروع تحلیل، متن برگه آزمایش را وارد کنید.',
+      });
+      return;
+    }
+
+    const queuedForAi = updateJobRecord(updated.id, (prev) => ({
+      ...prev,
+      status: 'processing',
+      stage: 'ai_validating',
+      progress: 60,
+      error_message: null,
+      ai_result: null,
+      dart_health_score: null,
+    }))!;
+
+    broadcastToJob(queuedForAi.id, { type: 'job:snapshot', job: queuedForAi });
+    broadcastQueueSnapshot();
+
+    setImmediate(() => {
+      void runAiAnalysisPipeline(queuedForAi.id, broadcastToJob);
+    });
+
+    res.json({ status: 'started', job_id: queuedForAi.id, job: queuedForAi });
+  });
+
   // POST /api/jobs/:id/retry/
   app.post('/api/jobs/:id/retry/', (req, res) => {
     const job = getJob(req.params.id);
@@ -255,8 +371,13 @@ async function startServer() {
       res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
       return;
     }
+    const aiOnly = req.body?.mode === 'ai_only' && Boolean(job.ocr_text?.trim());
     setImmediate(() => {
-      void runAnalysisPipeline(job.id, broadcastToJob);
+      if (aiOnly) {
+        void runAiAnalysisPipeline(job.id, broadcastToJob);
+      } else {
+        void runAnalysisPipeline(job.id, broadcastToJob);
+      }
     });
     res.json({ status: 'restarted', job_id: job.id });
   });
@@ -270,6 +391,156 @@ async function startServer() {
     }
     broadcastQueueSnapshot();
     res.status(204).send();
+  });
+
+  // GET /api/settings/ (LLM config + editable admin prompts + safe env status booleans)
+  app.get('/api/settings/', (_req, res) => {
+    const settings = getLlmSettings();
+    res.json({
+      settings,
+      envStatus: getServerEnvStatus(settings),
+      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+    });
+  });
+
+  // PUT /api/settings/
+  app.put('/api/settings/', (req, res) => {
+    try {
+      const updated = updateLlmSettings((req.body || {}) as Partial<LlmSettings>);
+      res.json({
+        settings: updated,
+        envStatus: getServerEnvStatus(updated),
+        defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+        defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'تنظیمات ارسالی معتبر نیست.',
+      });
+    }
+  });
+
+  // POST /api/settings/reset-prompt/
+  app.post('/api/settings/reset-prompt/', (_req, res) => {
+    const updated = resetGeneralPrompt();
+    res.json({
+      settings: updated,
+      envStatus: getServerEnvStatus(updated),
+      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+    });
+  });
+
+  // POST /api/settings/reset-trisomy-prompt/
+  app.post('/api/settings/reset-trisomy-prompt/', (_req, res) => {
+    const updated = resetTrisomyPrompt();
+    res.json({
+      settings: updated,
+      envStatus: getServerEnvStatus(updated),
+      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+    });
+  });
+
+  // POST /api/settings/test/ (server-side LLM connection probe)
+  app.post('/api/settings/test/', async (req, res) => {
+    const current = getLlmSettings();
+    const override = (req.body || {}) as Partial<LlmSettings>;
+    const provider =
+      override.provider === 'openai' ||
+      override.provider === 'openrouter' ||
+      override.provider === 'openai_compatible'
+        ? override.provider
+        : current.provider;
+    const started = Date.now();
+
+    const baseUrl = (
+      typeof override.llmBaseUrl === 'string'
+        ? override.llmBaseUrl
+        : current.llmBaseUrl
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const model =
+      (typeof override.llmModel === 'string'
+        ? override.llmModel
+        : current.llmModel
+      ).trim() || 'nmotron-opencode';
+    const envVarName =
+      (typeof override.apiKeyEnvVar === 'string'
+        ? override.apiKeyEnvVar
+        : current.apiKeyEnvVar
+      ).trim() || 'LLM_API_KEY';
+
+    if (!baseUrl || !/^https?:\/\//.test(baseUrl)) {
+      res.status(400).json({
+        ok: false,
+        provider,
+        model,
+        message: 'آدرس سرور مدل (Base URL) معتبر نیست.',
+      });
+      return;
+    }
+
+    const apiKey =
+      process.env[envVarName] || process.env.LLM_API_KEY || 'not-needed';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const probe = await fetch(buildOpenAiEndpoint(baseUrl, '/models'), {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      const latencyMs = Date.now() - started;
+      if (probe.ok) {
+        res.json({
+          ok: true,
+          provider,
+          model,
+          latencyMs,
+          message: `اتصال به سرور مدل با موفقیت برقرار شد (${latencyMs}ms).`,
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        provider,
+        model,
+        latencyMs,
+        message: `سرور مدل کد خطای ${probe.status} برگرداند.`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        provider,
+        model,
+        message:
+          err instanceof Error && err.name === 'AbortError'
+            ? 'زمان انتظار برای اتصال به سرور مدل به پایان رسید.'
+            : 'امکان برقراری ارتباط با آدرس سرور مدل وجود نداشت.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // POST /api/settings/test-ocr/ (server-side OCR engine probe)
+  app.post('/api/settings/test-ocr/', async (req, res) => {
+    const current = getLlmSettings();
+    const override = (req.body || {}) as Partial<LlmSettings>;
+    const merged: LlmSettings = {
+      ...current,
+      ...override,
+    };
+
+    const result = await testOcrConnection(merged);
+    if (result.ok) {
+      res.json(result);
+    } else {
+      res.status(502).json(result);
+    }
   });
 
   // Mount Vite in dev or serve static dist in production

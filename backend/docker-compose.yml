@@ -105,6 +105,14 @@ services:
       redis:
         condition: service_healthy
 
+  ocr-service:
+    build: ./ocr_service
+    restart: unless-stopped
+    ports:
+      - "8866:8866"
+    environment:
+      LOCAL_OCR_API_KEY: ${LOCAL_OCR_API_KEY:-}
+
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped

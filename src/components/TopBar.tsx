@@ -8,8 +8,10 @@ export type AppScreen =
   | 'queue'
   | 'add'
   | 'ocr'
+  | 'ocr_review'
   | 'ai'
-  | 'detail';
+  | 'detail'
+  | 'settings';
 
 interface TopBarProps {
   currentScreen: AppScreen;
@@ -18,6 +20,7 @@ interface TopBarProps {
   onNavigateDashboard: () => void;
   onNavigateTrisomy: () => void;
   onNavigateQueue: () => void;
+  onNavigateSettings: () => void;
   onNavigateAdd: () => void;
 }
 
@@ -33,10 +36,14 @@ function getDefaultTitle(screen: AppScreen): string {
       return 'افزودن نتیجه آزمایش';
     case 'ocr':
       return 'استخراج هوشمند متن';
+    case 'ocr_review':
+      return 'بازبینی و ویرایش متن OCR';
     case 'ai':
       return 'تحلیل پزشکی آزمایش';
     case 'detail':
       return 'گزارش کامل تحلیل';
+    case 'settings':
+      return 'تنظیمات مدل و پرامپت‌ها';
   }
 }
 
@@ -47,6 +54,7 @@ export function TopBar({
   onNavigateDashboard,
   onNavigateTrisomy,
   onNavigateQueue,
+  onNavigateSettings,
   onNavigateAdd,
 }: TopBarProps) {
   const activeTitle = titleText || getDefaultTitle(currentScreen);
@@ -109,6 +117,17 @@ export function TopBar({
             {activeQueueCount > 0
               ? ` (${toPersianDigits(activeQueueCount)})`
               : ''}
+          </button>
+          <button
+            type="button"
+            onClick={onNavigateSettings}
+            className={`min-h-[44px] whitespace-nowrap shrink-0 px-1 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded ${
+              currentScreen === 'settings'
+                ? 'text-teal-800 font-semibold underline underline-offset-8 decoration-2'
+                : ''
+            }`}
+          >
+            تنظیمات
           </button>
         </nav>
 

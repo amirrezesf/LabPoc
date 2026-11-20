@@ -8,16 +8,19 @@ import {
 import { GlassCard } from './GlassCard';
 import { ScoreRing } from './ScoreRing';
 import {
+  AlertTriangle,
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Dna,
+  FileEdit,
   FileText,
   MoreHorizontal,
   Printer,
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { AnalysisJob } from '../types/lab';
+import type { AnalysisJob, TrisomyRiskCategory } from '../types/lab';
 import {
   formatShamsiDate,
   formatShamsiTime,
@@ -30,15 +33,93 @@ interface ResultDetailScreenProps {
   job: AnalysisJob;
   onBack: () => void;
   onRetry: (jobId: string) => void;
+  onEditOcr?: (job: AnalysisJob) => void;
   onDelete: (jobId: string) => Promise<void>;
 }
 
 type FactorFilter = 'all' | 'abnormal' | 'normal';
 
+function getSignificanceBadge(sig?: string): {
+  label: string;
+  className: string;
+} | null {
+  switch ((sig || '').toLowerCase()) {
+    case 'major':
+      return {
+        label: 'اهمیت بالینی بالا',
+        className: 'bg-rose-100/90 text-rose-800',
+      };
+    case 'mild':
+      return {
+        label: 'تغییر خفیف',
+        className: 'bg-amber-100/90 text-amber-800',
+      };
+    case 'borderline':
+      return {
+        label: 'مرزی',
+        className: 'bg-slate-200/80 text-slate-700',
+      };
+    case 'minor':
+      return {
+        label: 'یافته جزئی',
+        className: 'bg-slate-100 text-slate-600',
+      };
+    default:
+      return null;
+  }
+}
+
+function getNumericRangeIndicator(
+  rawValue: string,
+  min?: number | null,
+  max?: number | null
+): { percent: number; outOfRange: boolean } | null {
+  if (typeof min !== 'number' || typeof max !== 'number' || max <= min) {
+    return null;
+  }
+  const normalized = rawValue.replace(/[۰-۹]/g, (d) =>
+    String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+  );
+  const val = Number.parseFloat(normalized);
+  if (!Number.isFinite(val)) return null;
+
+  const span = max - min;
+  const viewMin = min - span * 0.25;
+  const viewMax = max + span * 0.25;
+  const pct = ((val - viewMin) / (viewMax - viewMin)) * 100;
+  return {
+    percent: Math.max(4, Math.min(96, pct)),
+    outOfRange: val < min || val > max,
+  };
+}
+
+function getTrisomyRiskBadge(risk: TrisomyRiskCategory): {
+  label: string;
+  className: string;
+} {
+  if (risk === 'low_risk') {
+    return {
+      label: 'کم‌خطر',
+      className: 'bg-emerald-100/90 text-emerald-800',
+    };
+  }
+  if (risk === 'high_risk') {
+    return {
+      label: 'پرخطر',
+      className: 'bg-rose-100/90 text-rose-800',
+    };
+  }
+  return {
+    label: 'نامشخص / نیازمند بررسی',
+    className: 'bg-amber-100/90 text-amber-800',
+  };
+}
+
 export function ResultDetailScreen({
   job,
   onBack,
   onRetry,
+  onEditOcr,
   onDelete,
 }: ResultDetailScreenProps) {
   const [expandedIndex, setExpandedIndex] = useState<number | null>(0);
@@ -70,8 +151,17 @@ export function ResultDetailScreen({
 
   const actionMenuItems: MenuEntry[] = useMemo(
     () => [
+      ...(onEditOcr && (job.ocr_text?.trim() || job.pages.length > 0)
+        ? [
+            {
+              label: 'ویرایش متن OCR و تحلیل مجدد',
+              icon: <FileEdit className="h-4 w-4" />,
+              onSelect: () => onEditOcr(job),
+            },
+          ]
+        : []),
       {
-        label: 'تحلیل مجدد آزمایش',
+        label: 'استخراج مجدد OCR و تحلیل',
         icon: <RotateCcw className="h-4 w-4" />,
         onSelect: () => onRetry(job.id),
       },
@@ -88,7 +178,7 @@ export function ResultDetailScreen({
         onSelect: () => setConfirmDeleteOpen(true),
       },
     ],
-    [job.id, onRetry]
+    [job, onEditOcr, onRetry]
   );
 
   const handleConfirmDelete = async () => {
@@ -152,6 +242,11 @@ export function ResultDetailScreen({
                 <p className="mt-1.5 text-xs font-medium text-slate-600">
                   {ai.test_type || 'آزمایش پزشکی'} · {toPersianDigits(job.page_count)} صفحه
                 </p>
+                {ai.test_categories && ai.test_categories.length > 0 && (
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    بخش‌ها: {ai.test_categories.join(' · ')}
+                  </p>
+                )}
               </div>
 
               {/* Overall Score Gauge */}
@@ -244,6 +339,141 @@ export function ResultDetailScreen({
               )}
             </GlassCard>
 
+            {/* Structured cfDNA / Trisomy Details Card */}
+            {ai.trisomy_details && (
+              <GlassCard className="rounded-2xl p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-900/10 pb-4">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                    <Dna className="h-4 w-4 text-teal-700" aria-hidden="true" />
+                    <span>داده‌های ساختاریافته غربالگری تریزومی (cfDNA)</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    {ai.trisomy_details.fetal_fraction_percent !== null && (
+                      <span
+                        className={`rounded-lg px-2.5 py-1 font-semibold tabular-nums ${
+                          ai.trisomy_details.fetal_fraction_percent < 4
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-teal-50 text-teal-800'
+                        }`}
+                      >
+                        کسر جنینی: {toPersianDigits(ai.trisomy_details.fetal_fraction_percent)}٪
+                      </span>
+                    )}
+                    {ai.trisomy_details.fetal_sex && (
+                      <span className="rounded-lg bg-white/80 px-2.5 py-1 font-semibold text-slate-700">
+                        جنسیت گزارش‌شده:{' '}
+                        {ai.trisomy_details.fetal_sex === 'Female'
+                          ? 'دختر (Female)'
+                          : 'پسر (Male)'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {ai.trisomy_details.main_results.length > 0 && (
+                  <div className="mt-4 space-y-2">
+                    <h3 className="text-xs font-semibold text-slate-500">
+                      نتایج اصلی کروموزومی
+                    </h3>
+                    <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
+                      {ai.trisomy_details.main_results.map((item, idx) => {
+                        const badge = getTrisomyRiskBadge(item.risk_category);
+                        return (
+                          <div
+                            key={`${item.condition}-${idx}`}
+                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div dir="auto" className="font-bold text-slate-900">
+                                {item.condition}
+                                {item.disease_name ? ` — ${item.disease_name}` : ''}
+                              </div>
+                              {item.risk_category_raw && (
+                                <div dir="ltr" className="mt-0.5 text-[11px] text-slate-500">
+                                  گزارش آزمایشگاه: {item.risk_category_raw}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              {item.numeric_risk && (
+                                <span
+                                  dir="ltr"
+                                  className="font-mono font-semibold text-slate-700 tabular-nums"
+                                >
+                                  {item.numeric_risk}
+                                </span>
+                              )}
+                              <span
+                                className={`rounded-md px-2.5 py-1 text-[11px] font-bold ${badge.className}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {ai.trisomy_details.additional_results.length > 0 && (
+                  <div className="mt-4 space-y-2">
+                    <h3 className="text-xs font-semibold text-slate-500">
+                      سایر کروموزوم‌ها و بررسی‌های تکمیلی
+                    </h3>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {ai.trisomy_details.additional_results.map((item, idx) => {
+                        const badge = getTrisomyRiskBadge(item.risk_category);
+                        return (
+                          <div
+                            key={`${item.condition}-${idx}`}
+                            className="lab-glass-well flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
+                          >
+                            <span dir="auto" className="font-semibold text-slate-800">
+                              {item.condition}
+                            </span>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${badge.className}`}
+                            >
+                              {badge.label}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(ai.trisomy_details.unreadable_fields.length > 0 ||
+                  ai.trisomy_details.notes.length > 0) && (
+                  <div className="mt-4 space-y-2 border-t border-slate-900/10 pt-3 text-xs">
+                    {ai.trisomy_details.unreadable_fields.length > 0 && (
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-amber-900">
+                        <AlertTriangle
+                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          فیلدهای ناخوانا یا ناقص در تصویر:{' '}
+                          <span dir="ltr" className="font-mono font-semibold">
+                            {ai.trisomy_details.unreadable_fields.join(', ')}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                    {ai.trisomy_details.notes.length > 0 && (
+                      <div className="lab-glass-well rounded-xl px-3.5 py-2.5 text-slate-700">
+                        <span className="font-bold text-slate-900">یادداشت‌های برگه: </span>
+                        <span>{ai.trisomy_details.notes.join(' · ')}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </GlassCard>
+            )}
+
             {/* Factors List */}
             <GlassCard className="rounded-2xl p-6">
               <div className="flex flex-col gap-4 border-b border-slate-900/10 pb-5 sm:flex-row sm:items-center sm:justify-between">
@@ -291,6 +521,14 @@ export function ResultDetailScreen({
                 ) : (
                   filteredFactors.map((factor, idx) => {
                     const fStyle = getFactorStatusStyle(factor.status);
+                    const sigBadge = getSignificanceBadge(
+                      factor.clinical_significance
+                    );
+                    const rangeIndicator = getNumericRangeIndicator(
+                      factor.value,
+                      factor.reference_min,
+                      factor.reference_max
+                    );
                     const isExpanded = expandedIndex === idx;
 
                     return (
@@ -317,6 +555,13 @@ export function ResultDetailScreen({
                                 <span>{fStyle.symbol}</span>
                                 <span>{factor.status}</span>
                               </span>
+                              {sigBadge && factor.status !== 'نرمال' && (
+                                <span
+                                  className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${sigBadge.className}`}
+                                >
+                                  {sigBadge.label}
+                                </span>
+                              )}
                             </div>
 
                             <div className="mt-1 text-xs text-slate-600">
@@ -354,7 +599,38 @@ export function ResultDetailScreen({
 
                         {isExpanded && (
                           <div className="lab-glass-well mx-3 mb-2 rounded-xl px-4 py-3 text-sm leading-relaxed text-slate-700">
-                            {factor.explanation_fa}
+                            <p>{factor.explanation_fa}</p>
+
+                            {rangeIndicator && (
+                              <div className="mt-3 border-t border-slate-900/10 pt-2.5">
+                                <div
+                                  dir="ltr"
+                                  className="relative h-2 w-full overflow-hidden rounded-full bg-slate-200/80"
+                                >
+                                  <div
+                                    className="absolute inset-y-0 bg-emerald-500/25"
+                                    style={{ left: '16.67%', right: '16.67%' }}
+                                  />
+                                  <span
+                                    className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow ${
+                                      rangeIndicator.outOfRange
+                                        ? 'bg-amber-600'
+                                        : 'bg-teal-700'
+                                    }`}
+                                    style={{
+                                      left: `${rangeIndicator.percent}%`,
+                                    }}
+                                  />
+                                </div>
+                                <div
+                                  dir="ltr"
+                                  className="mt-1 flex justify-between font-mono text-[10px] text-slate-500 tabular-nums"
+                                >
+                                  <span>min: {factor.reference_min}</span>
+                                  <span>max: {factor.reference_max}</span>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

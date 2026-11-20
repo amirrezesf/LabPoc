@@ -86,6 +86,8 @@ export function AddLabResultScreen({
   const [trisomyType, setTrisomyType] = useState<TrisomyTestType>(
     TRISOMY_TEST_TYPES[0]
   );
+  const [patientContext, setPatientContext] = useState('');
+  const [showPatientContext, setShowPatientContext] = useState(false);
   const [images, setImages] = useState<SelectedImage[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [generatingSample, setGeneratingSample] = useState(false);
@@ -192,6 +194,9 @@ export function AddLabResultScreen({
       formData.append('category', category);
       if (isTrisomyCategory) {
         formData.append('trisomy_type', trisomyType);
+      }
+      if (patientContext.trim()) {
+        formData.append('patient_context', patientContext.trim());
       }
       for (const item of images) {
         formData.append('images', item.file, item.file.name);
@@ -317,6 +322,39 @@ export function AddLabResultScreen({
                 items={categoryMenuItems}
               />
             </div>
+
+            {/* Optional Patient Context Accordion (collapsed by default) */}
+            {!isTrisomyCategory && (
+              <div className="mt-5 border-t border-slate-900/10 pt-4">
+                <button
+                  type="button"
+                  aria-expanded={showPatientContext}
+                  onClick={() => setShowPatientContext((prev) => !prev)}
+                  className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-xs font-semibold text-slate-700 transition-colors hover:text-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                >
+                  <span>اطلاعات تکمیلی بیمار (سن، جنس، دارو...) — اختیاری</span>
+                  <ChevronDown
+                    className={`h-4 w-4 text-slate-500 transition-transform duration-200 ${
+                      showPatientContext ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {showPatientContext && (
+                  <div className="lab-glass-well mt-2.5 rounded-xl p-2.5">
+                    <textarea
+                      aria-label="اطلاعات تکمیلی بیمار"
+                      value={patientContext}
+                      onChange={(e) => setPatientContext(e.target.value)}
+                      rows={3}
+                      placeholder="مثلاً: آقا ۳۸ ساله، ناشتا، سابقه کم‌کاری تیروئید، مصرف لووتیروکسین ۵۰..."
+                      className="w-full resize-none bg-transparent text-xs leading-relaxed text-slate-800 placeholder:text-slate-400 outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </GlassCard>
 
           {/* Dedicated Section: Trisomy Screening Test Type */}
