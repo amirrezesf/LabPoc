@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Toaster, toast } from 'sonner';
 import { AddLabResultScreen } from './components/AddLabResultScreen';
 import { AdminSettingsScreen } from './components/AdminSettingsScreen';
 import { AiAnalysisScreen } from './components/AiAnalysisScreen';
@@ -154,10 +155,14 @@ export default function App() {
     const targetJob =
       jobs.find((j) => j.id === jobId) ??
       (activeJob?.id === jobId ? activeJob : null);
-    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry/`, {
-      method: 'POST',
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry/`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        toast.error('امکان شروع مجدد پردازش وجود نداشت.');
+        return;
+      }
       const hasImages = (targetJob?.pages?.length ?? 0) > 0;
       const patchJob = (j: AnalysisJob): AnalysisJob => ({
         ...j,
@@ -169,9 +174,12 @@ export default function App() {
 
       setJobs((prev) => prev.map((j) => (j.id === jobId ? patchJob(j) : j)));
       setActiveJob((prev) => (prev && prev.id === jobId ? patchJob(prev) : prev));
+      toast.success('پردازش مجدد آزمایش آغاز شد.');
       if (!stayInCurrentView) {
         setScreen(hasImages ? 'ocr' : 'ai');
       }
+    } catch {
+      toast.error('خطا در برقراری ارتباط با سرور.');
     }
   };
 
@@ -179,15 +187,22 @@ export default function App() {
     jobId: string,
     stayInQueue = false
   ) => {
-    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/`, {
-      method: 'DELETE',
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        toast.error('خطا در حذف آزمایش از سرور.');
+        return;
+      }
       setJobs((prev) => prev.filter((j) => j.id !== jobId));
       setActiveJob((prev) => (prev?.id === jobId ? null : prev));
+      toast.success('آزمایش با موفقیت حذف شد.');
       if (!stayInQueue) {
         setScreen('dashboard');
       }
+    } catch {
+      toast.error('امکان حذف آزمایش وجود نداشت.');
     }
   };
 
@@ -367,6 +382,20 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      <Toaster
+        dir="rtl"
+        position="bottom-left"
+        richColors
+        closeButton
+        toastOptions={{
+          style: {
+            fontFamily: 'var(--font-sans)',
+            borderRadius: '14px',
+            backdropFilter: 'blur(18px)',
+          },
+        }}
+      />
     </div>
   );
 }

@@ -13,6 +13,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { AnalysisJob } from '../types/lab';
 import { toPersianDigits } from '../utils/formatters';
 
@@ -102,10 +103,6 @@ export function OcrReviewScreen({
 
   const [submitting, setSubmitting] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    kind: 'success' | 'error';
-    text: string;
-  } | null>(null);
 
   // Sync if job refreshes from server
   useEffect(() => {
@@ -140,7 +137,6 @@ export function OcrReviewScreen({
   );
 
   const handlePageTextChange = (pageNum: number, value: string) => {
-    setFeedback(null);
     setPageTexts((prev) => {
       const next = { ...prev, [pageNum]: value };
       setCombinedText(buildCombinedFromPages(pageNumbers, next));
@@ -149,7 +145,6 @@ export function OcrReviewScreen({
   };
 
   const handleCombinedTextChange = (value: string) => {
-    setFeedback(null);
     setCombinedText(value);
     if (hasPages) {
       setPageTexts(parsePagesFromCombinedText(value, pageNumbers));
@@ -191,7 +186,6 @@ export function OcrReviewScreen({
 
   const handleSaveDraft = async () => {
     setSavingDraft(true);
-    setFeedback(null);
     try {
       const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/ocr/`, {
         method: 'PATCH',
@@ -202,15 +196,11 @@ export function OcrReviewScreen({
       if (!res.ok) {
         throw new Error(data.error || 'خطا در ذخیره پیش‌نویس متن');
       }
-      setFeedback({
-        kind: 'success',
-        text: 'تغییرات متن OCR با موفقیت ذخیره شد.',
-      });
+      toast.success('تغییرات متن OCR با موفقیت ذخیره شد.');
     } catch (err) {
-      setFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'ذخیره تغییرات ناموفق بود.',
-      });
+      toast.error(
+        err instanceof Error ? err.message : 'ذخیره تغییرات ناموفق بود.'
+      );
     } finally {
       setSavingDraft(false);
     }
@@ -218,15 +208,13 @@ export function OcrReviewScreen({
 
   const handleConfirmAndAnalyze = async () => {
     if (!effectiveCombinedText) {
-      setFeedback({
-        kind: 'error',
-        text: 'متن آزمایش خالی است. لطفاً پیش از ارسال به هوش مصنوعی، متن استخراج‌شده را بررسی یا وارد کنید.',
-      });
+      toast.error(
+        'متن آزمایش خالی است. لطفاً پیش از ارسال به هوش مصنوعی، متن استخراج‌شده را بررسی یا وارد کنید.'
+      );
       return;
     }
 
     setSubmitting(true);
-    setFeedback(null);
     try {
       const res = await fetch(
         `/api/jobs/${encodeURIComponent(job.id)}/confirm-ocr/`,
@@ -240,15 +228,14 @@ export function OcrReviewScreen({
       if (!res.ok) {
         throw new Error(data.error || 'خطا در تایید متن و شروع تحلیل هوشمند');
       }
+      toast.success('متن تایید شد؛ تحلیل هوشمند آغاز گردید.');
       onConfirmed(data.job as AnalysisJob);
     } catch (err) {
-      setFeedback({
-        kind: 'error',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'امکان شروع تحلیل هوشمند وجود نداشت.',
-      });
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : 'امکان شروع تحلیل هوشمند وجود نداشت.'
+      );
       setSubmitting(false);
     }
   };
@@ -300,7 +287,7 @@ export function OcrReviewScreen({
         )}
       </div>
 
-      {/* Warnings / Feedback */}
+      {/* Warnings */}
       {(skippedCount > 0 || !effectiveCombinedText) && (
         <div className="mt-5 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs leading-relaxed text-amber-900">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
@@ -315,24 +302,6 @@ export function OcrReviewScreen({
               </span>
             )}
           </div>
-        </div>
-      )}
-
-      {feedback && (
-        <div
-          role="status"
-          className={`mt-4 flex items-center gap-2 rounded-2xl border px-4 py-3 text-xs font-semibold ${
-            feedback.kind === 'success'
-              ? 'border-emerald-200 bg-emerald-50/90 text-emerald-800'
-              : 'border-rose-200 bg-rose-50/90 text-rose-800'
-          }`}
-        >
-          {feedback.kind === 'success' ? (
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          ) : (
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          )}
-          <span>{feedback.text}</span>
         </div>
       )}
 
