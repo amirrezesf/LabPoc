@@ -323,6 +323,7 @@ function parseLlmJsonContent(rawContent: string): {
 interface ChatCompletionEnvelope {
   error?: { message?: string; code?: string; type?: string };
   choices?: Array<{
+    finish_reason?: string | null;
     message?: { content?: string };
     delta?: { content?: string };
   }>;
@@ -372,13 +373,16 @@ function splitTopLevelJsonObjects(raw: string): string[] {
 function extractAssistantContentFromEnvelope(
   rawBody: string,
   contentType: string
-): string | null {
+): { content: string | null; finishReason: string | null } {
   try {
     const single = JSON.parse(rawBody) as ChatCompletionEnvelope;
     if (single.error?.message) {
       throw new Error(`خطای سرور مدل: ${single.error.message}`);
     }
-    return single.choices?.[0]?.message?.content ?? null;
+    return {
+      content: single.choices?.[0]?.message?.content ?? null,
+      finishReason: single.choices?.[0]?.finish_reason ?? null,
+    };
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('خطای سرور مدل:')) {
       throw err;
@@ -398,6 +402,7 @@ function extractAssistantContentFromEnvelope(
     // Try SSE lines (data: {...}) if proxy returned streaming chunks
     if (/^\s*data:/m.test(rawBody)) {
       let assembled = '';
+      let finishReason: string | null = null;
       for (const line of rawBody.split(/\r?\n/)) {
         const trimmedLine = line.trim();
         if (!trimmedLine.startsWith('data:')) continue;
@@ -407,6 +412,9 @@ function extractAssistantContentFromEnvelope(
           const chunk = JSON.parse(dataPart) as ChatCompletionEnvelope;
           if (chunk.error?.message) {
             throw new Error(`خطای سرور مدل: ${chunk.error.message}`);
+          }
+          if (chunk.choices?.[0]?.finish_reason) {
+            finishReason = chunk.choices[0].finish_reason;
           }
           const piece =
             chunk.choices?.[0]?.delta?.content ??
@@ -425,8 +433,9 @@ function extractAssistantContentFromEnvelope(
       if (assembled.trim()) {
         console.warn('[LabPoc:AI] Recovered assistant content from SSE stream fallback', {
           assembledChars: assembled.length,
+          finishReason,
         });
-        return assembled;
+        return { content: assembled, finishReason };
       }
     }
 
@@ -435,12 +444,16 @@ function extractAssistantContentFromEnvelope(
     if (objectStrings.length > 0) {
       let fullMessageContent: string | null = null;
       let deltaCombined = '';
+      let finishReason: string | null = null;
 
       for (const objStr of objectStrings) {
         try {
           const obj = JSON.parse(objStr) as ChatCompletionEnvelope;
           if (obj.error?.message) {
             throw new Error(`خطای سرور مدل: ${obj.error.message}`);
+          }
+          if (obj.choices?.[0]?.finish_reason) {
+            finishReason = obj.choices[0].finish_reason;
           }
           const msg = obj.choices?.[0]?.message?.content;
           if (typeof msg === 'string' && msg.trim()) {
@@ -465,8 +478,9 @@ function extractAssistantContentFromEnvelope(
         console.warn('[LabPoc:AI] Recovered assistant content from multi-object JSON response', {
           objectsFound: objectStrings.length,
           recoveredChars: recovered.length,
+          finishReason,
         });
-        return recovered;
+        return { content: recovered, finishReason };
       }
     }
 
@@ -972,10 +986,17 @@ async function callOpenAiJsonCompletion(
   const endpointUrl = buildOpenAiEndpoint(baseUrl, '/chat/completions');
   const started = Date.now();
 
+  const configuredMaxTokens = Number(process.env.LLM_MAX_TOKENS);
+  const maxTokens =
+    Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
+      ? Math.round(configuredMaxTokens)
+      : 3072;
+
   console.info('[LabPoc:AI] Sending completion request ->', {
     endpointUrl,
     model: analysisModel,
     temperature: settings.temperature,
+    maxTokens,
     timeoutSeconds: settings.timeoutSeconds,
     hasApiKey: apiKey !== 'not-needed',
     promptChars: promptText.length,
@@ -987,8 +1008,8 @@ async function callOpenAiJsonCompletion(
     Math.max(10, settings.timeoutSeconds) * 1000
   );
 
-  try {
-    const res = await fetch(endpointUrl, {
+  const sendCompletion = async (includeMaxTokens: number | null) =>
+    fetch(endpointUrl, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -999,6 +1020,7 @@ async function callOpenAiJsonCompletion(
         model: analysisModel,
         temperature: settings.temperature,
         stream: false,
+        ...(includeMaxTokens ? { max_tokens: includeMaxTokens } : {}),
         messages: [
           { role: 'system', content: systemInstruction },
           { role: 'user', content: promptText },
@@ -1006,6 +1028,45 @@ async function callOpenAiJsonCompletion(
         response_format: { type: 'json_object' },
       }),
     });
+
+  try {
+    let res = await sendCompletion(maxTokens);
+
+    if (!res.ok && res.status === 400) {
+      const errBody = await res.text().catch(() => '');
+      const lowerErr = errBody.toLowerCase();
+      if (
+        lowerErr.includes('max_tokens') ||
+        lowerErr.includes('max_completion_tokens') ||
+        lowerErr.includes('context')
+      ) {
+        console.warn('[LabPoc:AI] Provider rejected max_tokens, retrying with compatible payload ->', {
+          status: res.status,
+          body: errBody.slice(0, 300),
+        });
+        res = await sendCompletion(lowerErr.includes('context') ? 1536 : null);
+      } else {
+        const elapsedMs = Date.now() - started;
+        const savedPath = saveLlmDebugResponse(jobId, {
+          status: res.status,
+          endpointUrl,
+          model: analysisModel,
+          contentType: res.headers.get('content-type') || '',
+          elapsedMs,
+          rawBody: errBody,
+          errorNote: `HTTP ${res.status}`,
+        });
+        console.error('[LabPoc:AI] HTTP error from LLM ->', {
+          status: res.status,
+          endpointUrl,
+          model: analysisModel,
+          elapsedMs,
+          savedPath,
+          body: errBody.slice(0, 800),
+        });
+        throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
+      }
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
@@ -1035,8 +1096,11 @@ async function callOpenAiJsonCompletion(
     const elapsedMs = Date.now() - started;
 
     let content: string | null = null;
+    let finishReason: string | null = null;
     try {
-      content = extractAssistantContentFromEnvelope(rawBody, contentType);
+      const extracted = extractAssistantContentFromEnvelope(rawBody, contentType);
+      content = extracted.content;
+      finishReason = extracted.finishReason;
     } catch (envErr) {
       const savedPath = saveLlmDebugResponse(jobId, {
         status: res.status,
@@ -1069,9 +1133,18 @@ async function callOpenAiJsonCompletion(
       savedPath,
       status: res.status,
       contentType,
+      finishReason,
       rawLength: rawBody.length,
       elapsedMs,
     });
+
+    if (finishReason === 'length') {
+      console.warn('[LabPoc:AI] Model output stopped at finish_reason="length" (may be truncated) ->', {
+        model: analysisModel,
+        maxTokens,
+        savedPath,
+      });
+    }
 
     if (!content) {
       console.error('[LabPoc:AI] Empty assistant content ->', {
@@ -1107,6 +1180,7 @@ async function callOpenAiJsonCompletion(
         '[LabPoc:AI] Failed to parse LLM JSON ->',
         {
           savedPath,
+          finishReason,
           parseError: errMsg,
           aroundError: cleanedPreview.slice(Math.max(0, pos - 220), pos + 220),
           preview: cleanedPreview.slice(0, 600),
@@ -1114,6 +1188,11 @@ async function callOpenAiJsonCompletion(
         },
         parseErr
       );
+      if (finishReason === 'length') {
+        throw new Error(
+          'پاسخ مدل به دلیل محدودیت سقف توکن خروجی (finish_reason=length) نیمه‌تمام قطع شد. لطفاً مدل قوی‌تر یا مقدار LLM_MAX_TOKENS بیشتری تنظیم کنید.'
+        );
+      }
       throw parseErr;
     }
   } catch (err) {

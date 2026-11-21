@@ -766,6 +766,11 @@ async function extractWithVisionLlm(
       body: JSON.stringify({
         model: ocrModel,
         temperature: 0.1,
+        stream: false,
+        max_tokens:
+          Number(process.env.LLM_MAX_TOKENS) > 0
+            ? Math.round(Number(process.env.LLM_MAX_TOKENS))
+            : 3072,
         response_format: { type: 'json_object' },
         messages: [
           {
