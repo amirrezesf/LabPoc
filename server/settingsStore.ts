@@ -721,10 +721,39 @@ export function renderTrisomyPromptTemplate(
     ocrText: string;
   }
 ): string {
-  const trisomyLabel = vars.trisomyType?.trim() || 'غربالگری بارداری و تریزومی (cfDNA / NIPT)';
+  const trisomyLabel = vars.trisomyType?.trim() || 'غربالگری بارداری و تریزومی';
+  const isCfdnaSelection = /cfdna|nipt|سل‌فری|سل فری/i.test(trisomyLabel);
+  const isNonCfdnaSelection =
+    !isCfdnaSelection &&
+    /nt|double\s*marker|quad\s*marker|ترکیبی|سکوئنشال|سه‌ماهه|سه ماهه|کواد/i.test(
+      trisomyLabel
+    );
+
+  const directiveBlock = isNonCfdnaSelection
+    ? [
+        '## Active Screening Mode (Selected by User)',
+        `- Selected Screening Type: ${trisomyLabel}`,
+        '- This is a maternal serum/ultrasound prenatal screening report (NOT cfDNA/NIPT), unless the OCR text explicitly proves otherwise.',
+        '- Leave "fetal_fraction_percent": null, "fetal_sex": null, and "additional_results": [] — NEVER add those fields to "unreadable_fields".',
+        '- Do NOT label "test_type" as cfDNA or NIPT unless the sheet itself states cfDNA/NIPT.',
+        '- Use "is_cfdna_report": true to confirm this is a valid prenatal trisomy screening report ("false" ONLY if not a pregnancy screening report).',
+        '- Classify "risk_category" using "low_risk" | "high_risk" | "intermediate" | "unclear". On FMF/combined sheets where only numeric ratios appear, treat < 1:1000 (e.g. 1:4414, 1:13827) as "low_risk", "Intermediate" or 1:251..1:1000 as "intermediate", and >= 1:250 as "high_risk". Do NOT list "risk_category_raw" in "unreadable_fields" when a clear numeric_risk ratio is present.',
+      ].join('\n')
+    : isCfdnaSelection
+      ? [
+          '## Active Screening Mode (Selected by User)',
+          `- Selected Screening Type: ${trisomyLabel}`,
+          '- This is a cfDNA / NIPT prenatal screening report; extract fetal_fraction_percent, fetal_sex, main_results, and additional_results when present.',
+        ].join('\n')
+      : '';
+
   let rendered = template
     .replaceAll('{{TITLE}}', vars.title)
     .replaceAll('{{TRISOMY_TYPE}}', trisomyLabel);
+
+  if (directiveBlock) {
+    rendered = `${rendered.trim()}\n\n${directiveBlock}`;
+  }
 
   if (rendered.includes('{{OCR_TEXT}}')) {
     rendered = rendered.replaceAll('{{OCR_TEXT}}', vars.ocrText);

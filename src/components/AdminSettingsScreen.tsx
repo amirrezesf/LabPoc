@@ -1334,7 +1334,7 @@ export function AdminSettingsScreen() {
                   <FileCode2 className="h-4 w-4 text-teal-700" aria-hidden="true" />
                   <span>
                     {promptTarget === 'trisomy'
-                      ? 'پرامپت استخراج گزارش غربالگری تریزومی (cfDNA / NIPT)'
+                      ? 'پرامپت استخراج گزارش غربالگری تریزومی و بارداری (NT / کواد مارکر / NIPT)'
                       : 'پرامپت تحلیل آزمایش‌های عمومی'}
                   </span>
                 </div>

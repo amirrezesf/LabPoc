@@ -911,7 +911,7 @@ function normalizeTrisomyResult(
     test_type:
       parsed.test_type ||
       job.trisomy_type ||
-      'غربالگری بارداری و تریزومی (cfDNA)',
+      'غربالگری بارداری و تریزومی',
     suggested_category: 'غربالگری بارداری و تریزومی',
     test_categories: Array.isArray(parsed.test_categories)
       ? parsed.test_categories.filter(Boolean).map(String)

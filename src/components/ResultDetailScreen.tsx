@@ -30,6 +30,7 @@ import {
   getFactorStatusStyle,
   getHealthStyle,
   getTrisomyVerdict,
+  isNonCfdnaScreeningReport,
   isTrisomyAnalysisJob,
   resolveTrisomyRowRisk,
   toPersianDigits,
@@ -178,6 +179,11 @@ export function ResultDetailScreen({
   const ai = job.ai_result;
   const isTrisomy = isTrisomyAnalysisJob(job);
   const trisomyVerdict = isTrisomy && ai ? getTrisomyVerdict(job) : null;
+  const isNonCfdna = isNonCfdnaScreeningReport({
+    testType: ai?.test_type,
+    trisomyType: job.trisomy_type,
+    fetalFractionPercent: ai?.trisomy_details?.fetal_fraction_percent,
+  });
   const visibleUnreadableFields = useMemo(() => {
     const td = ai?.trisomy_details;
     if (!td) return [];
@@ -468,7 +474,11 @@ export function ResultDetailScreen({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-900/10 pb-4">
                   <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                     <Dna className="h-4 w-4 text-teal-700" aria-hidden="true" />
-                    <span>داده‌های ساختاریافته غربالگری تریزومی (cfDNA)</span>
+                    <span>
+                      {isNonCfdna
+                        ? `داده‌های ساختاریافته ${job.trisomy_type || 'غربالگری تریزومی'}`
+                        : 'داده‌های ساختاریافته غربالگری تریزومی (cfDNA / NIPT)'}
+                    </span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3 text-xs">
