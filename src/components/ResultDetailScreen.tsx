@@ -24,12 +24,14 @@ import {
 } from 'lucide-react';
 import type { AnalysisJob, TrisomyRiskCategory } from '../types/lab';
 import {
+  filterApplicableUnreadableFields,
   formatShamsiDate,
   formatShamsiTime,
   getFactorStatusStyle,
   getHealthStyle,
   getTrisomyVerdict,
   isTrisomyAnalysisJob,
+  resolveTrisomyRowRisk,
   toPersianDigits,
 } from '../utils/formatters';
 
@@ -113,6 +115,12 @@ function getTrisomyRiskBadge(risk: TrisomyRiskCategory): {
       className: 'bg-rose-100/90 text-rose-800',
     };
   }
+  if (risk === 'intermediate') {
+    return {
+      label: 'بینابینی (ریسک مرزی)',
+      className: 'bg-amber-100/90 text-amber-800',
+    };
+  }
   return {
     label: 'نامشخص / نیازمند بررسی',
     className: 'bg-amber-100/90 text-amber-800',
@@ -170,6 +178,23 @@ export function ResultDetailScreen({
   const ai = job.ai_result;
   const isTrisomy = isTrisomyAnalysisJob(job);
   const trisomyVerdict = isTrisomy && ai ? getTrisomyVerdict(job) : null;
+  const visibleUnreadableFields = useMemo(() => {
+    const td = ai?.trisomy_details;
+    if (!td) return [];
+    const resolvedConditions = new Set<string>();
+    for (const r of td.main_results) {
+      if (resolveTrisomyRowRisk(r) !== 'unclear') resolvedConditions.add(r.condition);
+    }
+    for (const r of td.additional_results) {
+      if (resolveTrisomyRowRisk(r) !== 'unclear') resolvedConditions.add(r.condition);
+    }
+    return filterApplicableUnreadableFields(td.unreadable_fields, {
+      testType: ai?.test_type,
+      trisomyType: job.trisomy_type,
+      fetalFractionPercent: td.fetal_fraction_percent,
+      resolvedConditions,
+    });
+  }, [ai, job.trisomy_type]);
   const rating = ai?.health_rating;
   const healthStyle = getHealthStyle(rating?.label);
 
@@ -299,7 +324,8 @@ export function ResultDetailScreen({
                     <div
                       className={`flex h-14 w-14 items-center justify-center rounded-2xl bg-white/85 shadow-sm ${trisomyVerdict.textClass}`}
                     >
-                      {trisomyVerdict.status === 'positive' ? (
+                      {trisomyVerdict.status === 'positive' ||
+                      trisomyVerdict.status === 'intermediate' ? (
                         <AlertTriangle className="h-7 w-7" aria-hidden="true" />
                       ) : trisomyVerdict.status === 'unclear' ? (
                         <HelpCircle className="h-7 w-7" aria-hidden="true" />
@@ -475,7 +501,7 @@ export function ResultDetailScreen({
                     </h3>
                     <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
                       {ai.trisomy_details.main_results.map((item, idx) => {
-                        const badge = getTrisomyRiskBadge(item.risk_category);
+                        const badge = getTrisomyRiskBadge(resolveTrisomyRowRisk(item));
                         return (
                           <div
                             key={`${item.condition}-${idx}`}
@@ -522,7 +548,7 @@ export function ResultDetailScreen({
                     </h3>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {ai.trisomy_details.additional_results.map((item, idx) => {
-                        const badge = getTrisomyRiskBadge(item.risk_category);
+                        const badge = getTrisomyRiskBadge(resolveTrisomyRowRisk(item));
                         return (
                           <div
                             key={`${item.condition}-${idx}`}
@@ -543,10 +569,10 @@ export function ResultDetailScreen({
                   </div>
                 )}
 
-                {(ai.trisomy_details.unreadable_fields.length > 0 ||
+                {(visibleUnreadableFields.length > 0 ||
                   ai.trisomy_details.notes.length > 0) && (
                   <div className="mt-4 space-y-2 border-t border-slate-900/10 pt-3 text-xs">
-                    {ai.trisomy_details.unreadable_fields.length > 0 && (
+                    {visibleUnreadableFields.length > 0 && (
                       <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-amber-900">
                         <AlertTriangle
                           className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
@@ -555,7 +581,7 @@ export function ResultDetailScreen({
                         <span>
                           فیلدهای ناخوانا یا ناقص در تصویر:{' '}
                           <span dir="ltr" className="font-mono font-semibold">
-                            {ai.trisomy_details.unreadable_fields.join(', ')}
+                            {visibleUnreadableFields.join(', ')}
                           </span>
                         </span>
                       </div>

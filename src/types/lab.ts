@@ -69,7 +69,11 @@ export const TRISOMY_TEST_TYPES = [
 
 export type TrisomyTestType = (typeof TRISOMY_TEST_TYPES)[number];
 
-export type TrisomyRiskCategory = 'low_risk' | 'high_risk' | 'unclear';
+export type TrisomyRiskCategory =
+  | 'low_risk'
+  | 'high_risk'
+  | 'intermediate'
+  | 'unclear';
 
 export interface TrisomyMainResult {
   condition: string;

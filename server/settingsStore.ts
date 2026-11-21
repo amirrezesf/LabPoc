@@ -138,13 +138,13 @@ The lab's stated risk category is the only authority.
 - Selected Screening Type: {{TRISOMY_TYPE}}
 
 ## Background
-- The report comes from a cell-free DNA (cfDNA / NIPT) or prenatal trisomy screening test.
+- The report may come from a cell-free DNA (cfDNA / NIPT) test OR from prenatal serum/ultrasound screening such as First-Trimester Combined Screening (NT + Double Marker / FMF) or Second-Trimester Quad Marker.
 - It is a screening test, not a diagnostic test.
-- Expected conditions in the main table: Trisomy 21 (Down syndrome), Trisomy 18 (Edwards syndrome), Trisomy 13 (Patau syndrome), and sex chromosome aneuploidy (Turner, Klinefelter, XXX), plus NT/biochemical markers if included on the sheet.
-- An "Additional Test Result" table may list Trisomy 1-12, 14-17, 19, 20, 22 or microdeletions.
-- The report may also contain fetal gender and fetal fraction (a percentage).
-- Risk categories used by the lab are normally "Low risk" or "High risk".
-- The "Description" column often holds a numeric risk such as "1/10000" or "< 1:10,000".
+- Expected conditions in the main table: Trisomy 21 (Down syndrome), Trisomy 18 (Edwards syndrome), Trisomy 13 (Patau syndrome), and sex chromosome aneuploidy (Turner, Klinefelter, XXX) when present, plus NT/biochemical markers (Free β-hCG, PAPP-A, etc.) if included on the sheet.
+- An "Additional Test Result" table may list Trisomy 1-12, 14-17, 19, 20, 22 or microdeletions (cfDNA only).
+- cfDNA/NIPT reports may also contain fetal gender and fetal fraction (a percentage); First-Trimester Combined / Quad Marker reports normally do NOT have fetal fraction or fetal gender.
+- Risk categories used by labs are normally "Low risk" / "Negative", "High risk" / "Positive", or (especially in FMF First-Trimester screening) "Intermediate" / "Borderline".
+- The numeric risk / description column often holds a ratio such as "1/10000", "1:4414", "1:334", or "< 1:10,000".
 
 ## Input
 The text below was produced by OCR from a photo of the report. It may contain errors: misread characters, rows out of order, missing rows, or garbled text where a stamp or shadow covers the page. Some text may be in Persian; read it carefully if it clearly contains a result or lab note.
@@ -155,19 +155,23 @@ The text below was produced by OCR from a photo of the report. It may contain er
 
 ## Rules
 1. Extract only what is explicitly present in the OCR text. Never guess, infer, or fill in a value from general knowledge.
-2. If a value is missing, garbled, or ambiguous, set it to null and add the field name to "unreadable_fields". A wrong value is worse than a missing one.
-3. Copy risk categories exactly as written in "risk_category_raw", then normalize "risk_category" to one of: "low_risk", "high_risk", "unclear". Use "unclear" for anything else (for example "no call", "failed", "re-draw", "borderline", or unreadable text).
+2. If a value is actually printed on the sheet but is garbled or unreadable, set it to null and add the field name to "unreadable_fields". Do NOT add "fetal_fraction_percent", "fetal_sex", or "additional_results" to "unreadable_fields" on First-Trimester Combined (NT + Double Marker) or Quad Marker reports where those fields are not part of the test — simply leave them null / [].
+3. Copy printed risk wording into "risk_category_raw" (or null if only a numeric ratio is printed), then normalize "risk_category" to one of: "low_risk", "high_risk", "intermediate", "unclear":
+   - Use "low_risk" for Low risk / Negative / Screen Negative, OR when an FMF/combined sheet prints only a numeric risk ratio stricter than 1:1000 (e.g. 1:4414, 1:13827, <1:10000).
+   - Use "intermediate" when the sheet explicitly says Intermediate / Borderline, OR prints a numeric ratio between 1:251 and 1:1000 without an explicit Low/High risk label.
+   - Use "high_risk" for High risk / Positive / Screen Positive, OR a numeric risk ratio >= 1:250 (e.g. 1:50, 1:180).
+   - Use "unclear" ONLY for "no call", "failed", "re-draw", or genuinely missing/unreadable results.
 4. Do not compute totals, averages, scores, or overall health ratings. Do not add an "overall_result" or "health_rating" field. Downstream code will compute those deterministically from your extracted data.
-5. If the OCR text does not look like a prenatal trisomy / cfDNA screening report, return {"is_cfdna_report": false} and nothing else.
-6. Record anything unusual in "notes": mention of a vanished twin, twin pregnancy, low fetal fraction comments, repeat sampling, or text that appears to be cut off.
-7. Include the display fields required by the application UI ("test_type", "test_categories", "summary_fa", "possible_reasons", and per-item "explanation_fa"). Keep "summary_fa" and "explanation_fa" strictly factual restatements of the lab's printed risk categories in calm, respectful Persian, explicitly stating that screening results are risk estimates only and must be reviewed by a physician.
-8. Output valid JSON only. No explanations, no markdown, no text outside the JSON.
+5. If the OCR text does not look like a prenatal trisomy / cfDNA / pregnancy screening report, return {"is_cfdna_report": false} and nothing else.
+6. Record anything unusual or supplementary in "notes": biochemical markers (PAPP-A, Free β-hCG, MoM values), NT/CRL/gestational age, vanished twin, twin pregnancy, low fetal fraction comments, repeat sampling, or cut-off text.
+7. Include the display fields required by the application UI ("test_type", "test_categories", "summary_fa", "possible_reasons", and per-item "explanation_fa"). Keep "summary_fa" and "explanation_fa" strictly factual restatements of the lab's printed results in calm, respectful Persian, explicitly stating that screening results are risk estimates only and must be reviewed by a physician.
+8. Output valid JSON only. No explanations, no markdown, no text outside the JSON. Never put unescaped double quotes (") inside JSON string values; use «...» or single quotes instead.
 
 ## Output schema
 {
   "is_cfdna_report": true,
-  "test_type": "عنوان نوع آزمایش غربالگری به فارسی (مثلاً: آزمایش سل‌فری / NIPT غربالگری کروموزومی جنین)",
-  "test_categories": ["لیست زیرمجموعه‌های شناسایی‌شده به فارسی مثل: تریزومی‌های اصلی، کروموزوم‌های جنسی، کسر جنینی"],
+  "test_type": "عنوان نوع آزمایش غربالگری به فارسی (مثلاً: غربالگری سه‌ماهه اول NT + Double Marker یا آزمایش سل‌فری NIPT)",
+  "test_categories": ["لیست زیرمجموعه‌های شناسایی‌شده به فارسی مثل: تریزومی‌های اصلی، سونوگرافی NT، مارکرهای بیوشیمیایی"],
   "fetal_fraction_percent": null,
   "fetal_sex": null,
   "main_results": [
@@ -175,16 +179,16 @@ The text below was produced by OCR from a photo of the report. It may contain er
       "condition": "string",
       "disease_name": "string or null",
       "risk_category_raw": "string or null",
-      "risk_category": "low_risk | high_risk | unclear",
+      "risk_category": "low_risk | high_risk | intermediate | unclear",
       "numeric_risk": "string or null",
-      "explanation_fa": "توضیح کوتاه فارسی صرفاً بر اساس دسته‌بندی ریسک درج‌شده در برگه"
+      "explanation_fa": "توضیح کوتاه فارسی صرفاً بر اساس نتیجه و عدد ریسک درج‌شده در برگه"
     }
   ],
   "additional_results": [
     {
       "condition": "string",
       "risk_category_raw": "string or null",
-      "risk_category": "low_risk | high_risk | unclear",
+      "risk_category": "low_risk | high_risk | intermediate | unclear",
       "explanation_fa": "توضیح کوتاه فارسی صرفاً بر اساس گزارش برگه یا null"
     }
   ],

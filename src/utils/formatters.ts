@@ -1,4 +1,9 @@
-import type { AnalysisJob, FactorStatus, HealthLabel } from '../types/lab';
+import type {
+  AnalysisJob,
+  FactorStatus,
+  HealthLabel,
+  TrisomyRiskCategory,
+} from '../types/lab';
 
 export function toPersianDigits(input: string | number): string {
   const digits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
@@ -125,18 +130,162 @@ export function getFactorStatusStyle(status: FactorStatus): {
 }
 
 export interface TrisomyVerdict {
-  status: 'negative' | 'positive' | 'unclear';
+  status: 'negative' | 'positive' | 'intermediate' | 'unclear';
   badgeShort: string;
   riskTag: string;
   titleFa: string;
   subtitleFa: string;
   positiveCount: number;
+  intermediateCount: number;
   unclearCount: number;
   totalChecked: number;
   textClass: string;
   bgClass: string;
   borderClass: string;
   symbol: string;
+}
+
+export function normalizeTrisomyRiskString(raw: unknown): TrisomyRiskCategory {
+  const val = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ');
+  if (
+    val === 'low risk' ||
+    val === 'negative' ||
+    val === 'screen negative' ||
+    val === 'not detected' ||
+    val === 'normal' ||
+    val === 'کم‌خطر' ||
+    val === 'کم خطر' ||
+    val === 'منفی'
+  ) {
+    return 'low_risk';
+  }
+  if (
+    val === 'high risk' ||
+    val === 'positive' ||
+    val === 'screen positive' ||
+    val === 'detected' ||
+    val === 'abnormal' ||
+    val === 'پرخطر' ||
+    val === 'پر خطر' ||
+    val === 'مثبت'
+  ) {
+    return 'high_risk';
+  }
+  if (
+    val === 'intermediate' ||
+    val === 'intermediate risk' ||
+    val === 'borderline' ||
+    val === 'moderate risk' ||
+    val === 'medium risk' ||
+    val === 'بینابینی' ||
+    val === 'ریسک بینابینی' ||
+    val === 'مرزی'
+  ) {
+    return 'intermediate';
+  }
+  return 'unclear';
+}
+
+export function inferRiskFromNumericRisk(
+  numericRisk: string | null | undefined
+): TrisomyRiskCategory {
+  if (!numericRisk) return 'unclear';
+  const normalized = String(numericRisk)
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/,/g, '')
+    .trim();
+
+  const match = normalized.match(/([<>]=?)?\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)/);
+  if (!match) return 'unclear';
+
+  const comparator = match[1] || '';
+  const num = Number.parseFloat(match[2]);
+  const denom = Number.parseFloat(match[3]);
+  if (!Number.isFinite(num) || !Number.isFinite(denom) || num <= 0 || denom <= 0) {
+    return 'unclear';
+  }
+
+  const effectiveDenom = denom / num;
+  // Standard FMF / prenatal screening cutoffs:
+  // <= 1:250 -> High risk; 1:251..1:1000 -> Intermediate; < 1:1000 -> Low risk
+  if (comparator.startsWith('<') && effectiveDenom >= 1000) {
+    return 'low_risk';
+  }
+  if (effectiveDenom > 1000) return 'low_risk';
+  if (effectiveDenom > 250) return 'intermediate';
+  return 'high_risk';
+}
+
+export function resolveTrisomyRowRisk(row: {
+  risk_category?: unknown;
+  risk_category_raw?: string | null;
+  numeric_risk?: string | null;
+}): TrisomyRiskCategory {
+  const fromCategory = normalizeTrisomyRiskString(row.risk_category);
+  if (fromCategory !== 'unclear') return fromCategory;
+
+  const fromRaw = normalizeTrisomyRiskString(row.risk_category_raw);
+  if (fromRaw !== 'unclear') return fromRaw;
+
+  return inferRiskFromNumericRisk(row.numeric_risk);
+}
+
+export function isNonCfdnaScreeningReport(params: {
+  testType?: string | null;
+  trisomyType?: string | null;
+  fetalFractionPercent?: number | null;
+}): boolean {
+  if (params.fetalFractionPercent !== null && params.fetalFractionPercent !== undefined) {
+    return false;
+  }
+  const combined = `${params.testType ?? ''} ${params.trisomyType ?? ''}`.toLowerCase();
+  if (/cfdna|nipt|cell[- ]?free|سل‌فری|سل فری/.test(combined)) {
+    return false;
+  }
+  return /nt|double\s*marker|quad\s*marker|combined|sequential|fmf|دابل\s*مارکر|کواد|سه‌ماهه|سه ماهه|ترکیبی|سکوئنشال/.test(
+    combined
+  );
+}
+
+export function filterApplicableUnreadableFields(
+  fields: string[],
+  context: {
+    testType?: string | null;
+    trisomyType?: string | null;
+    fetalFractionPercent?: number | null;
+    resolvedConditions?: Set<string>;
+  }
+): string[] {
+  const nonCfdna = isNonCfdnaScreeningReport(context);
+  return fields.filter((field) => {
+    const clean = field.trim();
+    if (!clean) return false;
+    const lower = clean.toLowerCase();
+
+    if (
+      nonCfdna &&
+      (lower.includes('fetal_fraction') ||
+        lower.includes('fetal_sex') ||
+        lower.includes('additional_result'))
+    ) {
+      return false;
+    }
+
+    // If a row's risk_category_raw was flagged unreadable (e.g. main_results[Trisomy 13].risk_category_raw)
+    // but its risk was deterministically resolved from numeric_risk, don't flag the whole report unreadable.
+    if (lower.includes('risk_category_raw') && context.resolvedConditions) {
+      for (const cond of context.resolvedConditions) {
+        if (cond && lower.includes(cond.toLowerCase())) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  });
 }
 
 export function isTrisomyAnalysisJob(job: AnalysisJob): boolean {
@@ -149,25 +298,52 @@ export function isTrisomyAnalysisJob(job: AnalysisJob): boolean {
 
 export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
   const details = job.ai_result?.trisomy_details;
-  const allRows = [
-    ...(details?.main_results ?? []),
-    ...(details?.additional_results ?? []),
-  ];
+  const mainRows = details?.main_results ?? [];
+  const additionalRows = details?.additional_results ?? [];
+  const allRows = [...mainRows, ...additionalRows];
 
-  let status: 'negative' | 'positive' | 'unclear' = 'negative';
+  let status: 'negative' | 'positive' | 'intermediate' | 'unclear' = 'negative';
   let positiveCount = 0;
+  let intermediateCount = 0;
   let unclearCount = 0;
 
   if (details && allRows.length > 0) {
-    positiveCount = allRows.filter((r) => r.risk_category === 'high_risk').length;
-    unclearCount = allRows.filter((r) => r.risk_category === 'unclear').length;
+    const resolvedConditions = new Set<string>();
+    const resolvedRisks: TrisomyRiskCategory[] = [];
+
+    for (const r of mainRows) {
+      const risk = resolveTrisomyRowRisk(r);
+      resolvedRisks.push(risk);
+      if (risk !== 'unclear') resolvedConditions.add(r.condition);
+    }
+    for (const r of additionalRows) {
+      const risk = resolveTrisomyRowRisk(r);
+      resolvedRisks.push(risk);
+      if (risk !== 'unclear') resolvedConditions.add(r.condition);
+    }
+
+    positiveCount = resolvedRisks.filter((r) => r === 'high_risk').length;
+    intermediateCount = resolvedRisks.filter((r) => r === 'intermediate').length;
+    unclearCount = resolvedRisks.filter((r) => r === 'unclear').length;
+
     const lowFetalFraction =
       details.fetal_fraction_percent !== null &&
       details.fetal_fraction_percent < 4.0;
-    const hasUnreadable = details.unreadable_fields.length > 0;
+    const applicableUnreadable = filterApplicableUnreadableFields(
+      details.unreadable_fields,
+      {
+        testType: job.ai_result?.test_type,
+        trisomyType: job.trisomy_type,
+        fetalFractionPercent: details.fetal_fraction_percent,
+        resolvedConditions,
+      }
+    );
+    const hasUnreadable = applicableUnreadable.length > 0;
 
     if (positiveCount > 0) {
       status = 'positive';
+    } else if (intermediateCount > 0) {
+      status = 'intermediate';
     } else if (unclearCount > 0 || hasUnreadable || lowFetalFraction) {
       status = 'unclear';
     } else {
@@ -204,12 +380,34 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
           ? `${toPersianDigits(positiveCount)} شاخص با ریسک بالا در برگه گزارش شده است؛ مشاوره تخصصی پزشک ضروری است.`
           : 'در برگه غربالگری نتیجه مثبت (پرخطر) ثبت شده است؛ بررسی تخصصی پزشک ضروری است.',
       positiveCount,
+      intermediateCount,
       unclearCount,
       totalChecked: allRows.length || (job.ai_result?.factors?.length ?? 0),
       textClass: 'text-rose-700',
       bgClass: 'bg-rose-50/90',
       borderClass: 'border-rose-200',
       symbol: '▲',
+    };
+  }
+
+  if (status === 'intermediate') {
+    return {
+      status,
+      badgeShort: 'بینابینی',
+      riskTag: 'مرزی / نیازمند بررسی',
+      titleFa: 'بینابینی (نیازمند بررسی تکمیلی)',
+      subtitleFa:
+        intermediateCount > 0
+          ? `${toPersianDigits(intermediateCount)} شاخص در محدوده ریسک بینابینی (Intermediate) قرار دارد؛ سایر موارد بررسی‌شده منفی (کم‌خطر) هستند. بررسی با پزشک توصیه می‌شود.`
+          : 'نتیجه در محدوده ریسک بینابینی قرار دارد و نیازمند بررسی پزشک است.',
+      positiveCount,
+      intermediateCount,
+      unclearCount,
+      totalChecked: allRows.length || (job.ai_result?.factors?.length ?? 0),
+      textClass: 'text-amber-700',
+      bgClass: 'bg-amber-50/90',
+      borderClass: 'border-amber-200',
+      symbol: '◆',
     };
   }
 
@@ -222,6 +420,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
       subtitleFa:
         'بخشی از شاخص‌های برگه نامشخص، ناخوانا یا با کسر جنینی پایین ثبت شده است و نیاز به بررسی پزشک دارد.',
       positiveCount,
+      intermediateCount,
       unclearCount,
       totalChecked: allRows.length || (job.ai_result?.factors?.length ?? 0),
       textClass: 'text-amber-700',
@@ -239,6 +438,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     subtitleFa:
       'تمام شاخص‌های بررسی‌شده در این برگه غربالگری منفی (کم‌خطر) گزارش شده‌اند.',
     positiveCount,
+    intermediateCount,
     unclearCount,
     totalChecked: allRows.length || (job.ai_result?.factors?.length ?? 0),
     textClass: 'text-emerald-700',
