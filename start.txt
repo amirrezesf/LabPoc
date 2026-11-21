@@ -1,0 +1,3 @@
+cd backend && ([ -f .env ] || cp .env.example .env) 
+
+docker compose up -d --build postgres redis minio minio-init django-wsgi daphne-asgi celery-worker celery-beat nginx
