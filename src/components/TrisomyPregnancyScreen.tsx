@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Button } from 'glisse';
 import { GlassCard } from './GlassCard';
-import { ScoreRing } from './ScoreRing';
 import {
   Baby,
   ChevronDown,
@@ -12,7 +11,7 @@ import {
 import type { AnalysisJob } from '../types/lab';
 import {
   formatShamsiDate,
-  getHealthStyle,
+  getTrisomyVerdict,
   toPersianDigits,
 } from '../utils/formatters';
 
@@ -96,9 +95,7 @@ export function TrisomyPregnancyScreen({
       ) : (
         <div className="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2">
           {doneTrisomyJobs.map((job) => {
-            const label = job.ai_result?.health_rating?.label;
-            const style = getHealthStyle(label);
-            const score = job.ai_result?.health_rating?.score;
+            const verdict = getTrisomyVerdict(job);
 
             return (
               <GlassCard
@@ -132,21 +129,22 @@ export function TrisomyPregnancyScreen({
                       </p>
                     </div>
 
-                    {typeof score === 'number' && (
-                      <ScoreRing score={score} label={label} size="sm" />
-                    )}
+                    <div
+                      className={`flex shrink-0 flex-col items-center justify-center rounded-xl border px-3 py-2 text-center ${verdict.bgClass} ${verdict.borderClass}`}
+                    >
+                      <span className={`text-sm font-extrabold ${verdict.textClass}`}>
+                        {verdict.badgeShort}
+                      </span>
+                      <span className="mt-0.5 text-[10px] font-medium text-slate-600">
+                        {verdict.riskTag}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="mt-5 flex w-full items-center justify-between border-t border-slate-900/10 pt-3.5 text-xs">
-                    {label ? (
-                      <span className={`font-semibold ${style.textClass}`}>
-                        {style.symbol} وضعیت: {label}
-                      </span>
-                    ) : (
-                      <span className="font-semibold text-teal-800">
-                        ✔ تکمیل‌شده
-                      </span>
-                    )}
+                    <span className={`font-semibold ${verdict.textClass}`}>
+                      {verdict.symbol} نتیجه غربالگری: {verdict.titleFa}
+                    </span>
 
                     <span className="flex items-center gap-1 font-medium text-slate-600 group-hover:text-teal-800 transition-colors">
                       <span>مشاهده گزارش</span>

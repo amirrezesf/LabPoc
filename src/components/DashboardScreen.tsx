@@ -27,6 +27,8 @@ import {
 import {
   formatShamsiDate,
   getHealthStyle,
+  getTrisomyVerdict,
+  isTrisomyAnalysisJob,
   toPersianDigits,
 } from '../utils/formatters';
 
@@ -315,6 +317,9 @@ export function DashboardScreen({
             const label = job.ai_result?.health_rating?.label;
             const style = getHealthStyle(label);
             const score = job.ai_result?.health_rating?.score;
+            const isTrisomy =
+              job.status === 'done' && isTrisomyAnalysisJob(job);
+            const trisomyVerdict = isTrisomy ? getTrisomyVerdict(job) : null;
 
             return (
               <GlassCard
@@ -327,7 +332,7 @@ export function DashboardScreen({
                   onClick={() => onSelectJob(job)}
                   className="flex h-full w-full flex-col justify-between rounded-2xl p-5 sm:p-6 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
                 >
-                  {/* Focal Point 1: Title + Category · Date + ScoreRing */}
+                  {/* Focal Point 1: Title + Category · Date + Verdict / ScoreRing */}
                   <div className="flex w-full items-start justify-between gap-4">
                     <div className="min-w-0 flex-1">
                       <h3 className="text-base font-bold text-slate-900 line-clamp-1 group-hover:text-teal-800 transition-colors">
@@ -353,14 +358,35 @@ export function DashboardScreen({
                       </p>
                     </div>
 
-                    {typeof score === 'number' && (
-                      <ScoreRing score={score} label={label} size="sm" />
+                    {trisomyVerdict ? (
+                      <div
+                        className={`flex shrink-0 flex-col items-center justify-center rounded-xl border px-3 py-2 text-center ${trisomyVerdict.bgClass} ${trisomyVerdict.borderClass}`}
+                      >
+                        <span
+                          className={`text-sm font-extrabold ${trisomyVerdict.textClass}`}
+                        >
+                          {trisomyVerdict.badgeShort}
+                        </span>
+                        <span className="mt-0.5 text-[10px] font-medium text-slate-600">
+                          {trisomyVerdict.riskTag}
+                        </span>
+                      </div>
+                    ) : (
+                      typeof score === 'number' && (
+                        <ScoreRing score={score} label={label} size="sm" />
+                      )
                     )}
                   </div>
 
                   {/* Focal Point 3: Clear Status + View Action */}
                   <div className="mt-5 flex w-full items-center justify-between border-t border-slate-900/10 pt-3.5 text-xs">
-                    {job.status === 'done' && label ? (
+                    {trisomyVerdict ? (
+                      <span
+                        className={`font-semibold ${trisomyVerdict.textClass}`}
+                      >
+                        {trisomyVerdict.symbol} نتیجه: {trisomyVerdict.titleFa}
+                      </span>
+                    ) : job.status === 'done' && label ? (
                       <span className={`font-semibold ${style.textClass}`}>
                         {style.symbol} وضعیت: {label}
                       </span>

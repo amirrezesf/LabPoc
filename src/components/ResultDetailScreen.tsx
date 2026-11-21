@@ -15,9 +15,11 @@ import {
   Dna,
   FileEdit,
   FileText,
+  HelpCircle,
   MoreHorizontal,
   Printer,
   RotateCcw,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { AnalysisJob, TrisomyRiskCategory } from '../types/lab';
@@ -26,6 +28,8 @@ import {
   formatShamsiTime,
   getFactorStatusStyle,
   getHealthStyle,
+  getTrisomyVerdict,
+  isTrisomyAnalysisJob,
   toPersianDigits,
 } from '../utils/formatters';
 
@@ -99,13 +103,13 @@ function getTrisomyRiskBadge(risk: TrisomyRiskCategory): {
 } {
   if (risk === 'low_risk') {
     return {
-      label: 'کم‌خطر',
+      label: 'منفی (کم‌خطر)',
       className: 'bg-emerald-100/90 text-emerald-800',
     };
   }
   if (risk === 'high_risk') {
     return {
-      label: 'پرخطر',
+      label: 'مثبت (پرخطر)',
       className: 'bg-rose-100/90 text-rose-800',
     };
   }
@@ -113,6 +117,41 @@ function getTrisomyRiskBadge(risk: TrisomyRiskCategory): {
     label: 'نامشخص / نیازمند بررسی',
     className: 'bg-amber-100/90 text-amber-800',
   };
+}
+
+function formatFactorDisplayValue(
+  factor: { name: string; value: string; status: string },
+  isTrisomy: boolean
+): { text: string; isPersian: boolean } {
+  const raw = String(factor.value ?? '').trim();
+  const hasVerdict =
+    raw.includes('منفی') || raw.includes('مثبت') || raw.includes('نامشخص');
+
+  if (!isTrisomy || hasVerdict) {
+    return { text: raw, isPersian: /[\u0600-\u06FF]/.test(raw) };
+  }
+
+  const lowerName = factor.name.toLowerCase();
+  const isQuantitativeMeasure =
+    /fetal\s*fraction|cfdna\s*%|کسر\s*جنینی|fetal\s*sex|جنسیت|papp-?a|hcg|mom|crl|nuchal|nt\b|سن\s*بارداری/.test(
+      lowerName
+    );
+  if (isQuantitativeMeasure) {
+    return { text: raw, isPersian: /[\u0600-\u06FF]/.test(raw) };
+  }
+
+  const verdict =
+    factor.status === 'نرمال'
+      ? 'منفی (کم‌خطر)'
+      : factor.status === 'بالا' || factor.status === 'پایین'
+        ? 'مثبت (پرخطر)'
+        : 'نامشخص';
+
+  if (!raw || raw === 'کم‌خطر' || raw === 'کم خطر' || raw === 'پرخطر' || raw === 'پر خطر') {
+    return { text: verdict, isPersian: true };
+  }
+
+  return { text: `${verdict} · ${raw}`, isPersian: true };
 }
 
 export function ResultDetailScreen({
@@ -129,6 +168,8 @@ export function ResultDetailScreen({
   const [deleting, setDeleting] = useState(false);
 
   const ai = job.ai_result;
+  const isTrisomy = isTrisomyAnalysisJob(job);
+  const trisomyVerdict = isTrisomy && ai ? getTrisomyVerdict(job) : null;
   const rating = ai?.health_rating;
   const healthStyle = getHealthStyle(rating?.label);
 
@@ -249,35 +290,91 @@ export function ResultDetailScreen({
                 )}
               </div>
 
-              {/* Overall Score Gauge */}
-              {rating && (
+              {/* Screening Verdict (Trisomy) OR Overall Score Gauge (General Labs) */}
+              {trisomyVerdict ? (
                 <div className="mt-5 flex flex-col items-center text-center">
-                  <ScoreRing
-                    score={rating.score}
-                    label={rating.label}
-                    size="lg"
-                  />
-
                   <div
-                    className={`mt-4 inline-flex items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-bold ${healthStyle.bgClass} ${healthStyle.borderClass} ${healthStyle.textClass}`}
+                    className={`flex w-full flex-col items-center rounded-2xl border p-5 ${trisomyVerdict.bgClass} ${trisomyVerdict.borderClass}`}
                   >
-                    <span>{healthStyle.symbol}</span>
-                    <span>وضعیت کلی: {rating.label}</span>
+                    <div
+                      className={`flex h-14 w-14 items-center justify-center rounded-2xl bg-white/85 shadow-sm ${trisomyVerdict.textClass}`}
+                    >
+                      {trisomyVerdict.status === 'positive' ? (
+                        <AlertTriangle className="h-7 w-7" aria-hidden="true" />
+                      ) : trisomyVerdict.status === 'unclear' ? (
+                        <HelpCircle className="h-7 w-7" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck className="h-7 w-7" aria-hidden="true" />
+                      )}
+                    </div>
+
+                    <div className="mt-3 text-[11px] font-semibold text-slate-500">
+                      نتیجه کلی غربالگری تریزومی
+                    </div>
+                    <div
+                      className={`mt-1 text-xl font-extrabold ${trisomyVerdict.textClass}`}
+                    >
+                      {trisomyVerdict.titleFa}
+                    </div>
                   </div>
 
                   <p className="mt-3.5 text-sm leading-relaxed text-slate-700">
-                    {rating.reasoning}
+                    {trisomyVerdict.subtitleFa}
                   </p>
 
-                  {typeof job.dart_health_score === 'number' && (
-                    <div className="mt-4 flex w-full items-center justify-between border-t border-slate-900/10 pt-3 text-xs text-slate-600">
-                      <span>شاخص بالینی استاندارد</span>
-                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                        {toPersianDigits(job.dart_health_score)} / ۵
-                      </span>
+                  {ai.trisomy_details && (
+                    <div className="mt-4 w-full space-y-2 border-t border-slate-900/10 pt-3 text-xs text-slate-600">
+                      {ai.trisomy_details.fetal_fraction_percent !== null && (
+                        <div className="flex items-center justify-between">
+                          <span>کسر جنینی (Fetal Fraction)</span>
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {toPersianDigits(ai.trisomy_details.fetal_fraction_percent)}٪
+                          </span>
+                        </div>
+                      )}
+                      {ai.trisomy_details.fetal_sex && (
+                        <div className="flex items-center justify-between">
+                          <span>جنسیت گزارش‌شده</span>
+                          <span className="font-semibold text-slate-900">
+                            {ai.trisomy_details.fetal_sex === 'Female'
+                              ? 'دختر (Female)'
+                              : 'پسر (Male)'}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
+              ) : (
+                rating && (
+                  <div className="mt-5 flex flex-col items-center text-center">
+                    <ScoreRing
+                      score={rating.score}
+                      label={rating.label}
+                      size="lg"
+                    />
+
+                    <div
+                      className={`mt-4 inline-flex items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-bold ${healthStyle.bgClass} ${healthStyle.borderClass} ${healthStyle.textClass}`}
+                    >
+                      <span>{healthStyle.symbol}</span>
+                      <span>وضعیت کلی: {rating.label}</span>
+                    </div>
+
+                    <p className="mt-3.5 text-sm leading-relaxed text-slate-700">
+                      {rating.reasoning}
+                    </p>
+
+                    {typeof job.dart_health_score === 'number' && (
+                      <div className="mt-4 flex w-full items-center justify-between border-t border-slate-900/10 pt-3 text-xs text-slate-600">
+                        <span>شاخص بالینی استاندارد</span>
+                        <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                          {toPersianDigits(job.dart_health_score)} / ۵
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )
               )}
 
               {/* Organ / System Tags inside Inspector */}
@@ -530,6 +627,7 @@ export function ResultDetailScreen({
                       factor.reference_max
                     );
                     const isExpanded = expandedIndex === idx;
+                    const displayVal = formatFactorDisplayValue(factor, isTrisomy);
 
                     return (
                       <div key={`${factor.name}-${idx}`} className="py-2">
@@ -567,7 +665,7 @@ export function ResultDetailScreen({
                             <div className="mt-1 text-xs text-slate-600">
                               <span>محدوده مرجع: </span>
                               <span
-                                dir="ltr"
+                                dir="auto"
                                 className="inline-block font-mono text-slate-700 tabular-nums"
                               >
                                 {factor.reference_range || '—'}
@@ -576,9 +674,18 @@ export function ResultDetailScreen({
                           </div>
 
                           <div className="flex items-center gap-4 shrink-0">
-                            <div dir="ltr" className="text-left">
-                              <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
-                                {factor.value}
+                            <div
+                              dir={displayVal.isPersian ? 'rtl' : 'ltr'}
+                              className={displayVal.isPersian ? 'text-right' : 'text-left'}
+                            >
+                              <span
+                                className={
+                                  displayVal.isPersian
+                                    ? 'text-sm font-bold text-slate-900'
+                                    : 'font-mono text-base font-bold text-slate-900 tabular-nums'
+                                }
+                              >
+                                {displayVal.text}
                               </span>
                               {factor.unit && (
                                 <span className="ml-1.5 font-mono text-xs text-slate-500">

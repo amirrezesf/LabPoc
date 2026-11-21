@@ -367,11 +367,32 @@ interface RawTrisomyJson {
 }
 
 function normalizeRiskCategory(raw: unknown): TrisomyRiskCategory {
-  const val = String(raw ?? '').trim().toLowerCase();
-  if (val === 'low_risk' || val === 'low risk' || val === 'کم‌خطر' || val === 'کم خطر') {
+  const val = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ');
+  if (
+    val === 'low risk' ||
+    val === 'negative' ||
+    val === 'screen negative' ||
+    val === 'not detected' ||
+    val === 'normal' ||
+    val === 'کم‌خطر' ||
+    val === 'کم خطر' ||
+    val === 'منفی'
+  ) {
     return 'low_risk';
   }
-  if (val === 'high_risk' || val === 'high risk' || val === 'پرخطر' || val === 'پر خطر') {
+  if (
+    val === 'high risk' ||
+    val === 'positive' ||
+    val === 'screen positive' ||
+    val === 'detected' ||
+    val === 'abnormal' ||
+    val === 'پرخطر' ||
+    val === 'پر خطر' ||
+    val === 'مثبت'
+  ) {
     return 'high_risk';
   }
   return 'unclear';
@@ -396,6 +417,12 @@ function riskToHealthLabel(risk: TrisomyRiskCategory): HealthLabel {
   return 'متوسط';
 }
 
+function riskToPersianVerdict(risk: TrisomyRiskCategory): string {
+  if (risk === 'low_risk') return 'منفی (کم‌خطر)';
+  if (risk === 'high_risk') return 'مثبت (پرخطر)';
+  return 'نامشخص';
+}
+
 function defaultRiskExplanationFa(
   condition: string,
   risk: TrisomyRiskCategory,
@@ -405,10 +432,10 @@ function defaultRiskExplanationFa(
   const rawPart = rawRisk ? ` («${rawRisk}»)` : '';
   const numPart = numericRisk ? ` با ریسک عددی ${numericRisk}` : '';
   if (risk === 'low_risk') {
-    return `نتیجه ${condition} در برگه آزمایش به‌صورت کم‌خطر${rawPart}${numPart} ثبت شده است و نیازمند مرور روتین با پزشک معالج است.`;
+    return `نتیجه ${condition} در برگه آزمایش منفی / کم‌خطر${rawPart}${numPart} ثبت شده است و نیازمند مرور روتین با پزشک معالج است.`;
   }
   if (risk === 'high_risk') {
-    return `نتیجه ${condition} در برگه غربالگری به‌صورت پرخطر${rawPart}${numPart} گزارش شده است؛ غربالگری تشخیص قطعی نیست و مشاوره تخصصی زنان یا ژنتیک توصیه می‌شود.`;
+    return `نتیجه ${condition} در برگه غربالگری مثبت / پرخطر${rawPart}${numPart} گزارش شده است؛ غربالگری تشخیص قطعی نیست و مشاوره تخصصی زنان یا ژنتیک توصیه می‌شود.`;
   }
   return `وضعیت ${condition} در برگه استخراج‌شده نامشخص یا نیازمند بررسی مجدد${rawPart} ثبت شده است؛ لطفاً برگه اصلی را با پزشک خود بررسی کنید.`;
 }
@@ -440,9 +467,11 @@ function normalizeTrisomyResult(
   const mainResults: TrisomyMainResult[] = (parsed.main_results || []).map(
     (item) => {
       const condition = String(item.condition || '').trim() || 'شاخص غربالگری';
-      const risk = normalizeRiskCategory(
-        item.risk_category || item.risk_category_raw
-      );
+      const primaryRisk = normalizeRiskCategory(item.risk_category);
+      const risk =
+        primaryRisk !== 'unclear'
+          ? primaryRisk
+          : normalizeRiskCategory(item.risk_category_raw);
       const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
       const numRisk = item.numeric_risk ? String(item.numeric_risk) : null;
       return {
@@ -462,9 +491,11 @@ function normalizeTrisomyResult(
     parsed.additional_results || []
   ).map((item) => {
     const condition = String(item.condition || '').trim() || 'مورد تکمیلی';
-    const risk = normalizeRiskCategory(
-      item.risk_category || item.risk_category_raw
-    );
+    const primaryRisk = normalizeRiskCategory(item.risk_category);
+    const risk =
+      primaryRisk !== 'unclear'
+        ? primaryRisk
+        : normalizeRiskCategory(item.risk_category_raw);
     const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
     return {
       condition,
@@ -503,12 +534,12 @@ function normalizeTrisomyResult(
   let score = 10;
   let label: HealthLabel = 'عالی';
   let reasoning =
-    'تمام موارد استخراج‌شده از برگه در محدوده کم‌خطر گزارش شده‌اند.';
+    'نتیجه غربالگری منفی است؛ تمام موارد استخراج‌شده در محدوده کم‌خطر گزارش شده‌اند.';
 
   if (highCount > 0) {
     score = 2;
     label = 'ضعیف';
-    reasoning = `در برگه آزمایش ${highCount} مورد با دسته‌بندی «پرخطر» ثبت شده است؛ این نتیجه صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است.`;
+    reasoning = `نتیجه غربالگری مثبت است (${highCount} مورد پرخطر)؛ این آزمایش صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است.`;
   } else if (unclearCount > 0 || unreadableFields.length > 0 || lowFetalFraction) {
     score = 5;
     label = 'متوسط';
@@ -519,7 +550,7 @@ function normalizeTrisomyResult(
     score = 9;
     label = 'عالی';
     reasoning =
-      'نتایج اصلی آزمایش کم‌خطر گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است.';
+      'نتایج اصلی غربالگری منفی (کم‌خطر) گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است.';
   }
 
   const tags: Record<string, HealthLabel> = {};
@@ -551,11 +582,18 @@ function normalizeTrisomyResult(
     const labelWithDisease = row.disease_name
       ? `${row.condition} (${row.disease_name})`
       : row.condition;
+    const verdictLabel = riskToPersianVerdict(row.risk_category);
+    const refDetails = [
+      row.numeric_risk ? `ریسک عددی: ${row.numeric_risk}` : '',
+      row.risk_category_raw ? `گزارش برگه: ${row.risk_category_raw}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
     factors.push({
       name: labelWithDisease,
-      value: row.numeric_risk || row.risk_category_raw || row.risk_category,
+      value: verdictLabel,
       unit: '',
-      reference_range: row.risk_category_raw || 'Low risk',
+      reference_range: refDetails || 'Negative / Low risk',
       status: riskToFactorStatus(row.risk_category),
       clinical_significance:
         row.risk_category === 'high_risk'
@@ -575,11 +613,12 @@ function normalizeTrisomyResult(
   }
 
   for (const row of additionalResults) {
+    const verdictLabel = riskToPersianVerdict(row.risk_category);
     factors.push({
       name: `${row.condition} (بررسی تکمیلی)`,
-      value: row.risk_category_raw || row.risk_category,
+      value: verdictLabel,
       unit: '',
-      reference_range: row.risk_category_raw || 'Low risk',
+      reference_range: row.risk_category_raw || 'Negative / Low risk',
       status: riskToFactorStatus(row.risk_category),
       clinical_significance:
         row.risk_category === 'high_risk'
@@ -614,8 +653,8 @@ function normalizeTrisomyResult(
 
   const fallbackSummary =
     highCount > 0
-      ? `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} ${highCount} مورد با دسته‌بندی «پرخطر» استخراج شده است. آزمایش غربالگری تشخیص قطعی نیست و لازم است برگه اصلی توسط متخصص زنان یا ژنتیک بررسی شود.`
-      : `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} تمام شاخص‌های اصلی استخراج‌شده در محدوده کم‌خطر گزارش شده‌اند. نتیجه غربالگری برآورد ریسک است و تفسیر نهایی با نظر پزشک معالج انجام می‌شود.`;
+      ? `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} نتیجه مثبت (${highCount} مورد پرخطر) استخراج شده است. آزمایش غربالگری تشخیص قطعی نیست و لازم است برگه اصلی توسط متخصص زنان یا ژنتیک بررسی شود.`
+      : `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} نتیجه منفی (کم‌خطر) برای تمام شاخص‌های اصلی گزارش شده است. نتیجه غربالگری برآورد ریسک است و تفسیر نهایی با نظر پزشک معالج انجام می‌شود.`;
 
   return {
     test_type:
