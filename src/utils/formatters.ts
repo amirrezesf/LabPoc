@@ -305,6 +305,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
   let status: 'negative' | 'positive' | 'intermediate' | 'unclear' = 'negative';
   let positiveCount = 0;
   let intermediateCount = 0;
+  let negativeCount = 0;
   let unclearCount = 0;
 
   if (details && allRows.length > 0) {
@@ -324,6 +325,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
 
     positiveCount = resolvedRisks.filter((r) => r === 'high_risk').length;
     intermediateCount = resolvedRisks.filter((r) => r === 'intermediate').length;
+    negativeCount = resolvedRisks.filter((r) => r === 'low_risk').length;
     unclearCount = resolvedRisks.filter((r) => r === 'unclear').length;
 
     const lowFetalFraction =
@@ -354,6 +356,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     positiveCount = factors.filter(
       (f) => f.status === 'بالا' || f.status === 'پایین'
     ).length;
+    negativeCount = factors.filter((f) => f.status === 'نرمال').length;
     unclearCount = factors.filter((f) => f.status === 'ناشناخت').length;
     const label = job.ai_result?.health_rating?.label;
 
@@ -377,7 +380,11 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
       titleFa: 'مثبت (پرخطر)',
       subtitleFa:
         positiveCount > 0
-          ? `${toPersianDigits(positiveCount)} شاخص با ریسک بالا در برگه گزارش شده است؛ مشاوره تخصصی پزشک ضروری است.`
+          ? `${toPersianDigits(positiveCount)} شاخص مثبت (پرخطر)${
+              negativeCount > 0
+                ? ` و ${toPersianDigits(negativeCount)} شاخص منفی (کم‌خطر)`
+                : ''
+            } گزارش شده است؛ مشاوره تخصصی پزشک ضروری است.`
           : 'در برگه غربالگری نتیجه مثبت (پرخطر) ثبت شده است؛ بررسی تخصصی پزشک ضروری است.',
       positiveCount,
       intermediateCount,
@@ -394,12 +401,16 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     return {
       status,
       badgeShort: 'بینابینی',
-      riskTag: 'مرزی / نیازمند بررسی',
+      riskTag: 'ریسک متوسط (Intermediate)',
       titleFa: 'بینابینی (نیازمند بررسی تکمیلی)',
       subtitleFa:
         intermediateCount > 0
-          ? `${toPersianDigits(intermediateCount)} شاخص در محدوده ریسک بینابینی (Intermediate) قرار دارد؛ سایر موارد بررسی‌شده منفی (کم‌خطر) هستند. بررسی با پزشک توصیه می‌شود.`
-          : 'نتیجه در محدوده ریسک بینابینی قرار دارد و نیازمند بررسی پزشک است.',
+          ? `نه منفی قطعی و نه پرخطر: ${toPersianDigits(intermediateCount)} شاخص در محدوده بینابینی (Intermediate)${
+              negativeCount > 0
+                ? ` و ${toPersianDigits(negativeCount)} شاخص منفی (کم‌خطر)`
+                : ''
+            } گزارش شده است.`
+          : 'نتیجه در محدوده ریسک بینابینی (Intermediate) قرار دارد و نیازمند بررسی پزشک است.',
       positiveCount,
       intermediateCount,
       unclearCount,
