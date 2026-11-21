@@ -85,13 +85,239 @@ function stripJsonFences(raw: string): string {
   let trimmed = raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .trim();
-  if (trimmed.startsWith('```')) {
+
+  // Extract fenced block even if preceded/followed by prose
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch?.[1]) {
+    trimmed = fenceMatch[1].trim();
+  } else if (trimmed.startsWith('```')) {
     trimmed = trimmed
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/, '')
       .trim();
   }
   return trimmed;
+}
+
+function skipWsAndComments(src: string, idx: number): number {
+  let i = idx;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function repairMalformedJson(raw: string): string {
+  const stack: Array<'{' | '['> = [];
+  let out = '';
+  let inString = false;
+  let stringIsKey = false;
+  let lastStructuralChar = '';
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+
+    if (inString) {
+      if (ch === '\\') {
+        const next = raw[i + 1];
+        if (next === undefined) {
+          out += '\\\\';
+          i++;
+          continue;
+        }
+        if ('"\\/bfnrtu'.includes(next)) {
+          out += ch + next;
+          i += 2;
+          continue;
+        }
+        // Invalid escape sequence such as \% or \p -> drop stray backslash or escape it
+        out += '\\\\' + next;
+        i += 2;
+        continue;
+      }
+
+      if (ch === '\n') {
+        out += '\\n';
+        i++;
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        i++;
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        i++;
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        i++;
+        continue;
+      }
+
+      if (ch === '"') {
+        const nextIdx = skipWsAndComments(raw, i + 1);
+        const nextCh = raw[nextIdx];
+        let isRealClose = false;
+
+        if (stringIsKey) {
+          isRealClose = nextCh === ':';
+        } else {
+          if (nextCh === undefined || nextCh === '}' || nextCh === ']') {
+            isRealClose = true;
+          } else if (nextCh === ',') {
+            const afterCommaIdx = skipWsAndComments(raw, nextIdx + 1);
+            const afterCommaCh = raw[afterCommaIdx];
+            const top = stack[stack.length - 1];
+            if (top === '{') {
+              isRealClose = afterCommaCh === '"' || afterCommaCh === '}';
+            } else if (top === '[') {
+              isRealClose =
+                afterCommaCh === '"' ||
+                afterCommaCh === '{' ||
+                afterCommaCh === '[' ||
+                afterCommaCh === ']' ||
+                afterCommaCh === '-' ||
+                afterCommaCh === 't' ||
+                afterCommaCh === 'f' ||
+                afterCommaCh === 'n' ||
+                (afterCommaCh !== undefined &&
+                  afterCommaCh >= '0' &&
+                  afterCommaCh <= '9');
+            } else {
+              isRealClose = true;
+            }
+          }
+        }
+
+        if (isRealClose) {
+          inString = false;
+          out += '"';
+          lastStructuralChar = '"';
+        } else {
+          out += '\\"';
+        }
+        i++;
+        continue;
+      }
+
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Outside string: skip comments
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '"') {
+      const top = stack[stack.length - 1];
+      stringIsKey =
+        top === '{' && (lastStructuralChar === '{' || lastStructuralChar === ',');
+      inString = true;
+      out += '"';
+      i++;
+      continue;
+    }
+
+    // Strip trailing comma before } or ]
+    if (ch === ',') {
+      const nextIdx = skipWsAndComments(raw, i + 1);
+      const nextCh = raw[nextIdx];
+      if (nextCh === '}' || nextCh === ']') {
+        i++;
+        continue;
+      }
+    }
+
+    if (ch === '{' || ch === '[') {
+      stack.push(ch);
+      lastStructuralChar = ch;
+    } else if (ch === '}' || ch === ']') {
+      if (stack.length > 0) stack.pop();
+      lastStructuralChar = ch;
+    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
+      lastStructuralChar = ch;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function parseLlmJsonContent(rawContent: string): {
+  parsed: unknown;
+  repaired: boolean;
+  cleaned: string;
+} {
+  const cleaned = stripJsonFences(rawContent);
+
+  try {
+    return { parsed: JSON.parse(cleaned), repaired: false, cleaned };
+  } catch (primaryErr) {
+    // 1. Try top-level balanced JSON objects in case prose precedes/follows JSON
+    const candidates = splitTopLevelJsonObjects(cleaned);
+    for (const candidate of candidates) {
+      try {
+        return { parsed: JSON.parse(candidate), repaired: true, cleaned };
+      } catch {
+        // continue
+      }
+    }
+
+    // 2. Slice outermost {...} and run deterministic JSON repair (unescaped quotes, raw newlines, trailing commas)
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    const slice =
+      firstBrace !== -1 && lastBrace > firstBrace
+        ? cleaned.slice(firstBrace, lastBrace + 1)
+        : cleaned;
+
+    const repairedStr = repairMalformedJson(slice);
+    try {
+      return { parsed: JSON.parse(repairedStr), repaired: true, cleaned: repairedStr };
+    } catch {
+      const repairedObjects = splitTopLevelJsonObjects(repairedStr);
+      for (const objStr of repairedObjects) {
+        try {
+          return { parsed: JSON.parse(objStr), repaired: true, cleaned: objStr };
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    throw primaryErr;
+  }
 }
 
 interface ChatCompletionEnvelope {
@@ -739,7 +965,7 @@ function saveLlmDebugResponse(
 async function callOpenAiJsonCompletion(
   promptText: string,
   settings: LlmSettings,
-  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.',
+  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose. Never put unescaped double quotes (") inside JSON string values; use «...» or single quotes instead.',
   jobId = 'unknown'
 ): Promise<unknown> {
   const { baseUrl, apiKey, analysisModel } = resolveProviderCredentials(settings);
@@ -857,9 +1083,16 @@ async function callOpenAiJsonCompletion(
       throw new Error('پاسخ معتبری از مدل دریافت نشد.');
     }
 
-    const cleaned = stripJsonFences(content);
+    const cleanedPreview = stripJsonFences(content);
     try {
-      const parsed = JSON.parse(cleaned);
+      const { parsed, repaired } = parseLlmJsonContent(content);
+      if (repaired) {
+        console.warn('[LabPoc:AI] Recovered malformed LLM JSON via sanitization/repair ->', {
+          model: analysisModel,
+          savedPath,
+          responseChars: content.length,
+        });
+      }
       console.info('[LabPoc:AI] Completion JSON parsed ->', {
         model: analysisModel,
         responseChars: content.length,
@@ -867,11 +1100,20 @@ async function callOpenAiJsonCompletion(
       });
       return parsed;
     } catch (parseErr) {
-      console.error('[LabPoc:AI] Failed to parse LLM JSON ->', {
-        savedPath,
-        preview: cleaned.slice(0, 800),
-        tail: cleaned.slice(-400),
-      }, parseErr);
+      const errMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+      const posMatch = errMsg.match(/position\s+(\d+)/i);
+      const pos = posMatch ? Number(posMatch[1]) : 0;
+      console.error(
+        '[LabPoc:AI] Failed to parse LLM JSON ->',
+        {
+          savedPath,
+          parseError: errMsg,
+          aroundError: cleanedPreview.slice(Math.max(0, pos - 220), pos + 220),
+          preview: cleanedPreview.slice(0, 600),
+          tail: cleanedPreview.slice(-400),
+        },
+        parseErr
+      );
       throw parseErr;
     }
   } catch (err) {
@@ -1036,7 +1278,7 @@ async function executeAiAnalysisPhase(
     const rawTrisomyJson = (await callOpenAiJsonCompletion(
       trisomyPrompt,
       settings,
-      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Do not diagnose or add overall scores.',
+      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Never put unescaped double quotes (") inside JSON string values; use «...» or single quotes instead. Do not diagnose or add overall scores.',
       jobId
     )) as RawTrisomyJson;
     aiResult = normalizeTrisomyResult(rawTrisomyJson, job);
