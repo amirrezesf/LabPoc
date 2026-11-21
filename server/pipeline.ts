@@ -82,14 +82,170 @@ function normalizeFactorStatus(status: string): FactorStatus {
 }
 
 function stripJsonFences(raw: string): string {
-  const trimmed = raw.trim();
+  let trimmed = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
   if (trimmed.startsWith('```')) {
-    return trimmed
+    trimmed = trimmed
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/, '')
       .trim();
   }
   return trimmed;
+}
+
+interface ChatCompletionEnvelope {
+  error?: { message?: string; code?: string; type?: string };
+  choices?: Array<{
+    message?: { content?: string };
+    delta?: { content?: string };
+  }>;
+}
+
+function splitTopLevelJsonObjects(raw: string): string[] {
+  const chunks: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start !== -1) {
+          chunks.push(raw.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return chunks;
+}
+
+function extractAssistantContentFromEnvelope(
+  rawBody: string,
+  contentType: string
+): string | null {
+  try {
+    const single = JSON.parse(rawBody) as ChatCompletionEnvelope;
+    if (single.error?.message) {
+      throw new Error(`خطای سرور مدل: ${single.error.message}`);
+    }
+    return single.choices?.[0]?.message?.content ?? null;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('خطای سرور مدل:')) {
+      throw err;
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const posMatch = errMsg.match(/position\s+(\d+)/i);
+    const pos = posMatch ? Number(posMatch[1]) : 0;
+
+    console.error('[LabPoc:AI] Non-standard chat-completion response envelope ->', {
+      contentType,
+      rawLength: rawBody.length,
+      parseError: errMsg,
+      head: rawBody.slice(0, 300),
+      aroundError: rawBody.slice(Math.max(0, pos - 200), pos + 300),
+    });
+
+    // Try SSE lines (data: {...}) if proxy returned streaming chunks
+    if (/^\s*data:/m.test(rawBody)) {
+      let assembled = '';
+      for (const line of rawBody.split(/\r?\n/)) {
+        const trimmedLine = line.trim();
+        if (!trimmedLine.startsWith('data:')) continue;
+        const dataPart = trimmedLine.slice(5).trim();
+        if (!dataPart || dataPart === '[DONE]') continue;
+        try {
+          const chunk = JSON.parse(dataPart) as ChatCompletionEnvelope;
+          if (chunk.error?.message) {
+            throw new Error(`خطای سرور مدل: ${chunk.error.message}`);
+          }
+          const piece =
+            chunk.choices?.[0]?.delta?.content ??
+            chunk.choices?.[0]?.message?.content ??
+            '';
+          if (piece) assembled += piece;
+        } catch (chunkErr) {
+          if (
+            chunkErr instanceof Error &&
+            chunkErr.message.startsWith('خطای سرور مدل:')
+          ) {
+            throw chunkErr;
+          }
+        }
+      }
+      if (assembled.trim()) {
+        console.warn('[LabPoc:AI] Recovered assistant content from SSE stream fallback', {
+          assembledChars: assembled.length,
+        });
+        return assembled;
+      }
+    }
+
+    // Try concatenated JSON objects (e.g. {...}{...} or trailing frame after completion JSON)
+    const objectStrings = splitTopLevelJsonObjects(rawBody);
+    if (objectStrings.length > 0) {
+      let fullMessageContent: string | null = null;
+      let deltaCombined = '';
+
+      for (const objStr of objectStrings) {
+        try {
+          const obj = JSON.parse(objStr) as ChatCompletionEnvelope;
+          if (obj.error?.message) {
+            throw new Error(`خطای سرور مدل: ${obj.error.message}`);
+          }
+          const msg = obj.choices?.[0]?.message?.content;
+          if (typeof msg === 'string' && msg.trim()) {
+            fullMessageContent = msg;
+          }
+          const delta = obj.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string') {
+            deltaCombined += delta;
+          }
+        } catch (objErr) {
+          if (
+            objErr instanceof Error &&
+            objErr.message.startsWith('خطای سرور مدل:')
+          ) {
+            throw objErr;
+          }
+        }
+      }
+
+      const recovered = fullMessageContent ?? (deltaCombined.trim() ? deltaCombined : null);
+      if (recovered) {
+        console.warn('[LabPoc:AI] Recovered assistant content from multi-object JSON response', {
+          objectsFound: objectStrings.length,
+          recoveredChars: recovered.length,
+        });
+        return recovered;
+      }
+    }
+
+    throw err;
+  }
 }
 
 interface RawParsedAiJson {
@@ -525,6 +681,7 @@ async function callOpenAiJsonCompletion(
       body: JSON.stringify({
         model: analysisModel,
         temperature: settings.temperature,
+        stream: false,
         messages: [
           { role: 'system', content: systemInstruction },
           { role: 'user', content: promptText },
@@ -545,12 +702,15 @@ async function callOpenAiJsonCompletion(
       throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
     }
 
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content;
+    const rawBody = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+    const content = extractAssistantContentFromEnvelope(rawBody, contentType);
     if (!content) {
-      console.error('[LabPoc:AI] Empty choices[0].message.content ->', data);
+      console.error('[LabPoc:AI] Empty assistant content ->', {
+        contentType,
+        rawLength: rawBody.length,
+        rawSnippet: rawBody.slice(0, 500),
+      });
       throw new Error('پاسخ معتبری از مدل دریافت نشد.');
     }
 
@@ -567,6 +727,16 @@ async function callOpenAiJsonCompletion(
       console.error('[LabPoc:AI] Failed to parse LLM JSON ->', cleaned.slice(0, 500), parseErr);
       throw parseErr;
     }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      console.error('[LabPoc:AI] Request aborted on timeout ->', {
+        endpointUrl,
+        model: analysisModel,
+        timeoutSeconds: Math.max(10, settings.timeoutSeconds),
+        elapsedMs: Date.now() - started,
+      });
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -606,7 +776,11 @@ function handlePipelineError(
   ) {
     friendlyMsg =
       'سهمیه درخواست سرویس موقتاً تکمیل شده است. لطفاً کمی بعد دوباره تلاش کنید.';
-  } else if (rawMsg.includes('AbortError')) {
+  } else if (
+    (err instanceof Error && err.name === 'AbortError') ||
+    rawMsg.includes('AbortError') ||
+    rawMsg.includes('This operation was aborted')
+  ) {
     friendlyMsg =
       'زمان انتظار پاسخ از سرور به پایان رسید (Timeout).';
   }
