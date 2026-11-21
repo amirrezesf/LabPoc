@@ -646,10 +646,62 @@ function normalizeTrisomyResult(
   };
 }
 
+const DEBUG_DIR = path.resolve(process.cwd(), 'data', 'debug');
+
+function saveLlmDebugResponse(
+  jobId: string,
+  payload: {
+    status: number;
+    endpointUrl: string;
+    model: string;
+    contentType: string;
+    elapsedMs: number;
+    rawBody: string;
+    extractedContent?: string | null;
+    errorNote?: string;
+  }
+): string | null {
+  try {
+    if (!fs.existsSync(DEBUG_DIR)) {
+      fs.mkdirSync(DEBUG_DIR, { recursive: true });
+    }
+    const safeJob = (jobId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const filePath = path.join(DEBUG_DIR, `llm-${safeJob}-${stamp}.txt`);
+    const latestPath = path.join(DEBUG_DIR, 'llm-last-response.txt');
+    const report = [
+      `timestamp: ${new Date().toISOString()}`,
+      `jobId: ${jobId}`,
+      `status: ${payload.status}`,
+      `endpointUrl: ${payload.endpointUrl}`,
+      `model: ${payload.model}`,
+      `contentType: ${payload.contentType}`,
+      `elapsedMs: ${payload.elapsedMs}`,
+      `rawLength: ${payload.rawBody.length}`,
+      ...(payload.errorNote ? [`errorNote: ${payload.errorNote}`] : []),
+      '',
+      '=== RAW HTTP RESPONSE BODY ===',
+      payload.rawBody,
+      '',
+      ...(payload.extractedContent != null
+        ? ['=== EXTRACTED ASSISTANT CONTENT ===', payload.extractedContent, '']
+        : []),
+    ].join('\n');
+
+    fs.writeFileSync(filePath, report, 'utf-8');
+    fs.writeFileSync(latestPath, report, 'utf-8');
+    return filePath;
+  } catch (writeErr) {
+    console.error('[LabPoc:AI] Failed to save LLM debug response file ->', writeErr);
+    return null;
+  }
+}
+
 async function callOpenAiJsonCompletion(
   promptText: string,
   settings: LlmSettings,
-  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.'
+  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.',
+  jobId = 'unknown'
 ): Promise<unknown> {
   const { baseUrl, apiKey, analysisModel } = resolveProviderCredentials(settings);
   const endpointUrl = buildOpenAiEndpoint(baseUrl, '/chat/completions');
@@ -692,24 +744,76 @@ async function callOpenAiJsonCompletion(
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
+      const elapsedMs = Date.now() - started;
+      const savedPath = saveLlmDebugResponse(jobId, {
+        status: res.status,
+        endpointUrl,
+        model: analysisModel,
+        contentType: res.headers.get('content-type') || '',
+        elapsedMs,
+        rawBody: errBody,
+        errorNote: `HTTP ${res.status}`,
+      });
       console.error('[LabPoc:AI] HTTP error from LLM ->', {
         status: res.status,
         endpointUrl,
         model: analysisModel,
-        elapsedMs: Date.now() - started,
-        body: errBody.slice(0, 500),
+        elapsedMs,
+        savedPath,
+        body: errBody.slice(0, 800),
       });
       throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
     }
 
     const rawBody = await res.text();
     const contentType = res.headers.get('content-type') || '';
-    const content = extractAssistantContentFromEnvelope(rawBody, contentType);
+    const elapsedMs = Date.now() - started;
+
+    let content: string | null = null;
+    try {
+      content = extractAssistantContentFromEnvelope(rawBody, contentType);
+    } catch (envErr) {
+      const savedPath = saveLlmDebugResponse(jobId, {
+        status: res.status,
+        endpointUrl,
+        model: analysisModel,
+        contentType,
+        elapsedMs,
+        rawBody,
+        errorNote: envErr instanceof Error ? envErr.message : String(envErr),
+      });
+      console.error('[LabPoc:AI] Envelope parse failed ->', {
+        savedPath,
+        rawLength: rawBody.length,
+        head: rawBody.slice(0, 800),
+        tail: rawBody.slice(-500),
+      });
+      throw envErr;
+    }
+
+    const savedPath = saveLlmDebugResponse(jobId, {
+      status: res.status,
+      endpointUrl,
+      model: analysisModel,
+      contentType,
+      elapsedMs,
+      rawBody,
+      extractedContent: content,
+    });
+    console.info('[LabPoc:AI] Raw LLM response saved ->', {
+      savedPath,
+      status: res.status,
+      contentType,
+      rawLength: rawBody.length,
+      elapsedMs,
+    });
+
     if (!content) {
       console.error('[LabPoc:AI] Empty assistant content ->', {
+        savedPath,
         contentType,
         rawLength: rawBody.length,
-        rawSnippet: rawBody.slice(0, 500),
+        rawSnippet: rawBody.slice(0, 800),
       });
       throw new Error('پاسخ معتبری از مدل دریافت نشد.');
     }
@@ -724,7 +828,11 @@ async function callOpenAiJsonCompletion(
       });
       return parsed;
     } catch (parseErr) {
-      console.error('[LabPoc:AI] Failed to parse LLM JSON ->', cleaned.slice(0, 500), parseErr);
+      console.error('[LabPoc:AI] Failed to parse LLM JSON ->', {
+        savedPath,
+        preview: cleaned.slice(0, 800),
+        tail: cleaned.slice(-400),
+      }, parseErr);
       throw parseErr;
     }
   } catch (err) {
@@ -745,12 +853,14 @@ async function callOpenAiJsonCompletion(
 async function analyzeWithOpenAiCompatibleEndpoint(
   promptText: string,
   settings: LlmSettings,
-  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.'
+  systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.',
+  jobId = 'unknown'
 ): Promise<AiAnalysisResult> {
   const parsed = (await callOpenAiJsonCompletion(
     promptText,
     settings,
-    systemInstruction
+    systemInstruction,
+    jobId
   )) as RawParsedAiJson;
   return normalizeParsedAiResult(parsed);
 }
@@ -887,7 +997,8 @@ async function executeAiAnalysisPhase(
     const rawTrisomyJson = (await callOpenAiJsonCompletion(
       trisomyPrompt,
       settings,
-      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Do not diagnose or add overall scores.'
+      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Do not diagnose or add overall scores.',
+      jobId
     )) as RawTrisomyJson;
     aiResult = normalizeTrisomyResult(rawTrisomyJson, job);
   } else {
@@ -903,7 +1014,9 @@ async function executeAiAnalysisPhase(
 
     aiResult = await analyzeWithOpenAiCompatibleEndpoint(
       generalPrompt,
-      settings
+      settings,
+      undefined,
+      jobId
     );
   }
 
