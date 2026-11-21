@@ -496,6 +496,17 @@ async function callOpenAiJsonCompletion(
   systemInstruction = 'Return ONLY valid JSON without markdown code fences or extra prose.'
 ): Promise<unknown> {
   const { baseUrl, apiKey, analysisModel } = resolveProviderCredentials(settings);
+  const endpointUrl = buildOpenAiEndpoint(baseUrl, '/chat/completions');
+  const started = Date.now();
+
+  console.info('[LabPoc:AI] Sending completion request ->', {
+    endpointUrl,
+    model: analysisModel,
+    temperature: settings.temperature,
+    timeoutSeconds: settings.timeoutSeconds,
+    hasApiKey: apiKey !== 'not-needed',
+    promptChars: promptText.length,
+  });
 
   const controller = new AbortController();
   const timer = setTimeout(
@@ -504,7 +515,7 @@ async function callOpenAiJsonCompletion(
   );
 
   try {
-    const res = await fetch(buildOpenAiEndpoint(baseUrl, '/chat/completions'), {
+    const res = await fetch(endpointUrl, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -523,6 +534,14 @@ async function callOpenAiJsonCompletion(
     });
 
     if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[LabPoc:AI] HTTP error from LLM ->', {
+        status: res.status,
+        endpointUrl,
+        model: analysisModel,
+        elapsedMs: Date.now() - started,
+        body: errBody.slice(0, 500),
+      });
       throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
     }
 
@@ -531,10 +550,23 @@ async function callOpenAiJsonCompletion(
     };
     const content = data.choices?.[0]?.message?.content;
     if (!content) {
+      console.error('[LabPoc:AI] Empty choices[0].message.content ->', data);
       throw new Error('پاسخ معتبری از مدل دریافت نشد.');
     }
 
-    return JSON.parse(stripJsonFences(content));
+    const cleaned = stripJsonFences(content);
+    try {
+      const parsed = JSON.parse(cleaned);
+      console.info('[LabPoc:AI] Completion JSON parsed ->', {
+        model: analysisModel,
+        responseChars: content.length,
+        elapsedMs: Date.now() - started,
+      });
+      return parsed;
+    } catch (parseErr) {
+      console.error('[LabPoc:AI] Failed to parse LLM JSON ->', cleaned.slice(0, 500), parseErr);
+      throw parseErr;
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -578,6 +610,9 @@ function handlePipelineError(
     friendlyMsg =
       'زمان انتظار پاسخ از سرور به پایان رسید (Timeout).';
   }
+
+  console.error('[LabPoc:PipelineError]', { jobId, rawMsg, friendlyMsg });
+  console.error(err);
 
   const failedJob = updateJobRecord(jobId, (prev) => ({
     ...prev,
@@ -656,6 +691,15 @@ async function executeAiAnalysisPhase(
     job.category === 'غربالگری بارداری و تریزومی' ||
     Boolean(job.trisomy_type);
 
+  console.info('[LabPoc:Pipeline] Starting AI analysis phase ->', {
+    jobId,
+    category: job.category,
+    isTrisomyJob,
+    ocrChars: combinedOcrText.length,
+    provider: settings.provider,
+    model: settings.llmModel,
+  });
+
   let aiResult: AiAnalysisResult;
   if (isTrisomyJob) {
     const trisomyPrompt = renderTrisomyPromptTemplate(
@@ -705,6 +749,13 @@ async function executeAiAnalysisPhase(
     error_message: null,
   }))!;
 
+  console.info('[LabPoc:Pipeline] AI analysis completed ->', {
+    jobId,
+    score: aiResult.health_rating.score,
+    dartScore,
+    factorsCount: aiResult.factors.length,
+  });
+
   broadcast(jobId, { type: 'job:done', job });
 }
 
@@ -712,17 +763,30 @@ export async function runAnalysisPipeline(
   jobId: string,
   broadcast: BroadcastFn
 ): Promise<void> {
-  if (activeRuns.has(jobId)) return;
+  if (activeRuns.has(jobId)) {
+    console.warn('[LabPoc:Pipeline] Ignoring duplicate runAnalysisPipeline call for active job', jobId);
+    return;
+  }
   activeRuns.add(jobId);
 
   try {
     const initial = getJob(jobId);
-    if (!initial) return;
+    if (!initial) {
+      console.warn('[LabPoc:Pipeline] Job not found:', jobId);
+      return;
+    }
 
     const settings = getLlmSettings();
     const hasImagePages = initial.pages.length > 0;
     const preExistingOcr = initial.ocr_text?.trim() || '';
     const ocrEngineLabel = getOcrEngineLabelFa(settings);
+    console.info('[LabPoc:Pipeline] Starting job pipeline ->', {
+      jobId,
+      title: initial.title,
+      category: initial.category,
+      ocrEngine: settings.ocrEngine,
+      pagesCount: initial.pages.length,
+    });
 
     let job = updateJobRecord(jobId, (prev) => ({
       ...prev,
@@ -879,6 +943,13 @@ export async function runAnalysisPipeline(
       error_message: null,
     }))!;
 
+    console.info('[LabPoc:Pipeline] OCR stage finished; awaiting user review ->', {
+      jobId,
+      extractedPages: extractedChunks.length,
+      totalPages,
+      combinedChars: combinedOcrText.length,
+    });
+
     broadcast(jobId, {
       type: 'ocr:review_ready',
       job,
@@ -895,7 +966,10 @@ export async function runAiAnalysisPipeline(
   jobId: string,
   broadcast: BroadcastFn
 ): Promise<void> {
-  if (activeRuns.has(jobId)) return;
+  if (activeRuns.has(jobId)) {
+    console.warn('[LabPoc:Pipeline] Ignoring duplicate runAiAnalysisPipeline call for active job', jobId);
+    return;
+  }
   activeRuns.add(jobId);
 
   try {

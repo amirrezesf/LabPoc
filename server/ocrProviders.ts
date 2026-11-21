@@ -145,6 +145,12 @@ async function extractWithAzureDocIntel(
 
   let operationLocation = '';
   try {
+    console.info('[LabPoc:OCR:Azure] Submitting page ->', {
+      url: analyzeUrl,
+      modelId: settings.azureDocModelId || 'prebuilt-layout',
+      hasKey: Boolean(apiKey),
+      bytes: imageBuffer.length,
+    });
     const submitRes = await fetch(analyzeUrl, {
       method: 'POST',
       signal: submitController.signal,
@@ -159,6 +165,7 @@ async function extractWithAzureDocIntel(
 
     if (!submitRes.ok) {
       const errText = await submitRes.text();
+      console.error('[LabPoc:OCR:Azure] Submit failed ->', submitRes.status, errText.slice(0, 400));
       throw new Error(
         `خطا در ارسال تصویر به Azure Document Intelligence (${submitRes.status}): ${errText.slice(0, 200)}`
       );
@@ -430,6 +437,13 @@ async function extractWithGoogleVision(
   const timer = setTimeout(() => controller.abort(), getTimeoutMs(settings));
 
   try {
+    console.info('[LabPoc:OCR:GoogleVision] Sending page ->', {
+      endpoint,
+      feature: settings.googleVisionFeature || 'DOCUMENT_TEXT_DETECTION',
+      languageHints,
+      hasKey: Boolean(apiKey),
+      bytes: imageBuffer.length,
+    });
     const res = await fetch(endpoint, {
       method: 'POST',
       signal: controller.signal,
@@ -453,6 +467,7 @@ async function extractWithGoogleVision(
 
     if (!res.ok) {
       const errBody = await res.text();
+      console.error('[LabPoc:OCR:GoogleVision] HTTP error ->', res.status, errBody.slice(0, 400));
       throw new Error(
         `خطا در ارتباط با Google Cloud Vision (${res.status}): ${errBody.slice(0, 200)}`
       );
@@ -468,6 +483,7 @@ async function extractWithGoogleVision(
 
     const first = data.responses?.[0];
     if (first?.error?.message) {
+      console.error('[LabPoc:OCR:GoogleVision] API response error ->', first.error);
       throw new Error(`خطای Google Cloud Vision: ${first.error.message}`);
     }
 
@@ -591,6 +607,16 @@ async function extractWithLocalOcr(
   const timer = setTimeout(() => controller.abort(), getTimeoutMs(settings));
 
   try {
+    console.info('[LabPoc:OCR:Local] Sending page ->', {
+      serviceUrl,
+      engine: settings.localOcrEngine || 'paddleocr',
+      languages: languages.length > 0 ? languages : ['fa', 'en'],
+      useTableStructure: settings.localOcrUseTableStructure,
+      reconstructLines: settings.localOcrReconstructLines,
+      useGpu: settings.localOcrUseGpu,
+      hasToken: Boolean(token),
+      bytes: imageBuffer.length,
+    });
     const res = await fetch(serviceUrl, {
       method: 'POST',
       signal: controller.signal,
@@ -608,6 +634,7 @@ async function extractWithLocalOcr(
 
     if (!res.ok) {
       const errBody = await res.text();
+      console.error('[LabPoc:OCR:Local] HTTP error ->', res.status, serviceUrl, errBody.slice(0, 400));
       throw new Error(
         `خطا در ارتباط با سرویس OCR محلی (${res.status}): ${errBody.slice(0, 200)}`
       );
@@ -721,8 +748,15 @@ async function extractWithVisionLlm(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), getTimeoutMs(settings));
 
+  const endpointUrl = buildOpenAiEndpoint(baseUrl, '/chat/completions');
   try {
-    const res = await fetch(buildOpenAiEndpoint(baseUrl, '/chat/completions'), {
+    console.info('[LabPoc:OCR:VisionLLM] Sending page ->', {
+      endpointUrl,
+      ocrModel,
+      hasApiKey: apiKey !== 'not-needed',
+      bytes: imageBuffer.length,
+    });
+    const res = await fetch(endpointUrl, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -762,14 +796,23 @@ async function extractWithVisionLlm(
     });
 
     if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[LabPoc:OCR:VisionLLM] HTTP error ->', res.status, endpointUrl, errBody.slice(0, 500));
       throw new Error(`خطا در ارتباط با مدل OCR (${res.status})`);
     }
 
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    const rawContent = stripJsonFences(data.choices?.[0]?.message?.content || '{}');
-    const parsed = JSON.parse(rawContent) as Partial<OcrPageOutput>;
+    const rawTextContent = data.choices?.[0]?.message?.content || '{}';
+    const rawContent = stripJsonFences(rawTextContent);
+    let parsed: Partial<OcrPageOutput>;
+    try {
+      parsed = JSON.parse(rawContent) as Partial<OcrPageOutput>;
+    } catch (parseErr) {
+      console.error('[LabPoc:OCR:VisionLLM] Invalid JSON returned ->', rawContent.slice(0, 400), parseErr);
+      throw parseErr;
+    }
 
     return {
       isLabReport: parsed.isLabReport !== false,
@@ -793,18 +836,50 @@ export async function extractPageOcrWithEngine(
   mimeType: string,
   settings: LlmSettings
 ): Promise<OcrPageOutput> {
+  const started = Date.now();
   const imageBuffer = fs.readFileSync(imagePath);
+  console.info('[LabPoc:OCR] extractPageOcrWithEngine ->', {
+    ocrEngine: settings.ocrEngine,
+    imagePath,
+    mimeType,
+    bytes: imageBuffer.length,
+  });
 
-  switch (settings.ocrEngine) {
-    case 'azure_doc_intel':
-      return extractWithAzureDocIntel(imageBuffer, mimeType, settings);
-    case 'google_vision':
-      return extractWithGoogleVision(imageBuffer, mimeType, settings);
-    case 'paddle_easy_ocr':
-      return extractWithLocalOcr(imageBuffer, mimeType, settings);
-    case 'vision_llm':
-    default:
-      return extractWithVisionLlm(imageBuffer, mimeType, settings);
+  try {
+    let output: OcrPageOutput;
+    switch (settings.ocrEngine) {
+      case 'azure_doc_intel':
+        output = await extractWithAzureDocIntel(imageBuffer, mimeType, settings);
+        break;
+      case 'google_vision':
+        output = await extractWithGoogleVision(imageBuffer, mimeType, settings);
+        break;
+      case 'paddle_easy_ocr':
+        output = await extractWithLocalOcr(imageBuffer, mimeType, settings);
+        break;
+      case 'vision_llm':
+      default:
+        output = await extractWithVisionLlm(imageBuffer, mimeType, settings);
+        break;
+    }
+
+    console.info('[LabPoc:OCR] Page OCR finished ->', {
+      ocrEngine: settings.ocrEngine,
+      isLabReport: output.isLabReport,
+      isBlurryOrUnreadable: output.isBlurryOrUnreadable,
+      qualityScore: output.qualityScore,
+      extractedChars: output.extractedText.length,
+      elapsedMs: Date.now() - started,
+    });
+    return output;
+  } catch (err) {
+    console.error('[LabPoc:OCR] extractPageOcrWithEngine failed ->', {
+      ocrEngine: settings.ocrEngine,
+      imagePath,
+      elapsedMs: Date.now() - started,
+      error: err instanceof Error ? err.message : err,
+    });
+    throw err;
   }
 }
 
@@ -819,6 +894,7 @@ export async function testOcrConnection(
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
+  console.info('[LabPoc:OCR:Test] Probing OCR connection ->', { ocrEngine });
 
   try {
     if (ocrEngine === 'azure_doc_intel') {
@@ -839,13 +915,15 @@ export async function testOcrConnection(
           message: `متغیر محیطی ${envVar} روی سرور تنظیم نشده است.`,
         };
       }
-      const probe = await fetch(buildAzureModelInfoUrl(settings), {
+      const modelUrl = buildAzureModelInfoUrl(settings);
+      const probe = await fetch(modelUrl, {
         method: 'GET',
         signal: controller.signal,
         headers: { 'Ocp-Apim-Subscription-Key': apiKey },
       });
       const latencyMs = Date.now() - started;
       if (probe.ok) {
+        console.info('[LabPoc:OCR:Test] Azure OK ->', { modelUrl, latencyMs });
         return {
           ok: true,
           ocrEngine,
@@ -854,6 +932,8 @@ export async function testOcrConnection(
           message: `اتصال به Azure Document Intelligence (${settings.azureDocModelId}) برقرار شد (${latencyMs}ms).`,
         };
       }
+      const errBody = await probe.text().catch(() => '');
+      console.error('[LabPoc:OCR:Test] Azure failed ->', probe.status, modelUrl, errBody.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -900,6 +980,7 @@ export async function testOcrConnection(
       });
       const latencyMs = Date.now() - started;
       if (probe.ok) {
+        console.info('[LabPoc:OCR:Test] Google Vision OK ->', { endpoint, latencyMs });
         return {
           ok: true,
           ocrEngine,
@@ -909,6 +990,7 @@ export async function testOcrConnection(
         };
       }
       const errText = await probe.text();
+      console.error('[LabPoc:OCR:Test] Google Vision failed ->', probe.status, endpoint, errText.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -947,6 +1029,7 @@ export async function testOcrConnection(
             engines?: Record<string, boolean>;
           };
           if (info.engines && info.engines[settings.localOcrEngine] === false) {
+            console.error('[LabPoc:OCR:Test] Local OCR engine missing ->', { healthUrl, engines: info.engines });
             return {
               ok: false,
               ocrEngine,
@@ -958,6 +1041,7 @@ export async function testOcrConnection(
         } catch {
           // Non-JSON /health is acceptable
         }
+        console.info('[LabPoc:OCR:Test] Local OCR OK ->', { healthUrl, engineInfo, latencyMs });
         return {
           ok: true,
           ocrEngine,
@@ -966,6 +1050,8 @@ export async function testOcrConnection(
           message: `اتصال به سرویس OCR محلی (${engineInfo}) برقرار شد (${latencyMs}ms).`,
         };
       }
+      const errBody = await probe.text().catch(() => '');
+      console.error('[LabPoc:OCR:Test] Local OCR failed ->', probe.status, healthUrl, errBody.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -986,13 +1072,15 @@ export async function testOcrConnection(
     const envVar = settings.apiKeyEnvVar || 'LLM_API_KEY';
     const apiKey =
       process.env[envVar] || process.env.LLM_API_KEY || 'not-needed';
-    const probe = await fetch(buildOpenAiEndpoint(baseUrl, '/models'), {
+    const modelsUrl = buildOpenAiEndpoint(baseUrl, '/models');
+    const probe = await fetch(modelsUrl, {
       method: 'GET',
       signal: controller.signal,
       headers: { Authorization: `Bearer ${apiKey}` },
     });
     const latencyMs = Date.now() - started;
     if (probe.ok) {
+      console.info('[LabPoc:OCR:Test] Vision LLM OK ->', { modelsUrl, ocrModel: settings.ocrModel, latencyMs });
       return {
         ok: true,
         ocrEngine,
@@ -1001,6 +1089,8 @@ export async function testOcrConnection(
         message: `مدل بینایی (${settings.ocrModel}) آماده پردازش OCR است (${latencyMs}ms).`,
       };
     }
+    const errBody = await probe.text().catch(() => '');
+    console.error('[LabPoc:OCR:Test] Vision LLM failed ->', probe.status, modelsUrl, errBody.slice(0, 300));
     return {
       ok: false,
       ocrEngine,
@@ -1008,6 +1098,7 @@ export async function testOcrConnection(
       message: `سرور مدل Vision LLM کد خطای ${probe.status} برگرداند.`,
     };
   } catch (err) {
+    console.error('[LabPoc:OCR:Test] Exception during OCR probe ->', { ocrEngine, err });
     return {
       ok: false,
       ocrEngine,

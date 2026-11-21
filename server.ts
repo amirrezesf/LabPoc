@@ -247,6 +247,12 @@ async function startServer() {
 
     createJobRecord(newJob);
     broadcastQueueSnapshot();
+    console.info('[LabPoc:API] Created job ->', {
+      jobId,
+      title,
+      category,
+      pagesCount: pages.length,
+    });
 
     // Trigger asynchronous background pipeline (OCR -> AI -> Save)
     setImmediate(() => {
@@ -357,6 +363,11 @@ async function startServer() {
     broadcastToJob(queuedForAi.id, { type: 'job:snapshot', job: queuedForAi });
     broadcastQueueSnapshot();
 
+    console.info('[LabPoc:API] Confirm OCR -> starting AI phase', {
+      jobId: queuedForAi.id,
+      ocrChars: queuedForAi.ocr_text.length,
+    });
+
     setImmediate(() => {
       void runAiAnalysisPipeline(queuedForAi.id, broadcastToJob);
     });
@@ -372,6 +383,7 @@ async function startServer() {
       return;
     }
     const aiOnly = req.body?.mode === 'ai_only' && Boolean(job.ocr_text?.trim());
+    console.info('[LabPoc:API] Retry job ->', { jobId: job.id, aiOnly });
     setImmediate(() => {
       if (aiOnly) {
         void runAiAnalysisPipeline(job.id, broadcastToJob);
@@ -485,16 +497,24 @@ async function startServer() {
 
     const apiKey =
       process.env[envVarName] || process.env.LLM_API_KEY || 'not-needed';
+    const modelsEndpoint = buildOpenAiEndpoint(baseUrl, '/models');
+    console.info('[LabPoc:API] Probing LLM ->', {
+      modelsEndpoint,
+      provider,
+      model,
+      hasApiKey: apiKey !== 'not-needed',
+    });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const probe = await fetch(buildOpenAiEndpoint(baseUrl, '/models'), {
+      const probe = await fetch(modelsEndpoint, {
         method: 'GET',
         signal: controller.signal,
         headers: { Authorization: `Bearer ${apiKey}` },
       });
       const latencyMs = Date.now() - started;
       if (probe.ok) {
+        console.info('[LabPoc:API] LLM probe OK ->', { modelsEndpoint, latencyMs });
         res.json({
           ok: true,
           provider,
@@ -504,6 +524,8 @@ async function startServer() {
         });
         return;
       }
+      const errBody = await probe.text().catch(() => '');
+      console.error('[LabPoc:API] LLM probe HTTP error ->', probe.status, modelsEndpoint, errBody.slice(0, 400));
       res.status(502).json({
         ok: false,
         provider,
@@ -512,6 +534,7 @@ async function startServer() {
         message: `سرور مدل کد خطای ${probe.status} برگرداند.`,
       });
     } catch (err) {
+      console.error('[LabPoc:API] LLM probe exception ->', modelsEndpoint, err);
       res.status(502).json({
         ok: false,
         provider,
@@ -539,8 +562,20 @@ async function startServer() {
     if (result.ok) {
       res.json(result);
     } else {
+      console.error('[LabPoc:API] OCR test failed ->', result);
       res.status(502).json(result);
     }
+  });
+
+  // Central Express error handler for Multer / JSON / API errors
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    console.error('[LabPoc:ExpressError]', req.method, req.originalUrl, err);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const message = err instanceof Error ? err.message : 'خطای داخلی سرور رخ داد.';
+    res.status(400).json({ error: message });
   });
 
   // Mount Vite in dev or serve static dist in production
@@ -559,7 +594,16 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
+    const active = getLlmSettings();
     console.log(`LabPoc server listening on http://0.0.0.0:${PORT}`);
+    console.info('[LabPoc:Startup] Config ->', {
+      nodeEnv: process.env.NODE_ENV || 'development',
+      ocrEngine: active.ocrEngine,
+      localOcrUrl: active.localOcrUrl,
+      provider: active.provider,
+      llmBaseUrl: active.llmBaseUrl,
+      llmModel: active.llmModel,
+    });
   });
 }
 

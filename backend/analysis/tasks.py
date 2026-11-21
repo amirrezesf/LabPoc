@@ -1,10 +1,13 @@
 import base64
 import io
 import json
+import logging
 import os
 import time
+import urllib.error
 import urllib.request
 from datetime import timedelta
+from typing import Any
 from asgiref.sync import async_to_sync
 from celery import shared_task
 from channels.layers import get_channel_layer
@@ -23,6 +26,8 @@ from .models import (
 )
 from .serializers import AnalysisJobDetailSerializer
 from .storage import download_report_image
+
+logger = logging.getLogger("analysis.tasks")
 
 
 def _render_general_prompt(template: str, job: AnalysisJob, combined_ocr: str) -> str:
@@ -55,17 +60,20 @@ def _render_trisomy_prompt(template: str, job: AnalysisJob, combined_ocr: str) -
 
 
 def _broadcast(job: AnalysisJob, event_type: str, message: str = "") -> None:
-    channel_layer = get_channel_layer()
-    payload = {
-        "type": event_type,
-        "job": AnalysisJobDetailSerializer(job).data,
-    }
-    if message:
-        payload["message"] = message
-    async_to_sync(channel_layer.group_send)(
-        f"job_{job.id}",
-        {"type": "job_update", "payload": payload},
-    )
+    try:
+        channel_layer = get_channel_layer()
+        payload = {
+            "type": event_type,
+            "job": AnalysisJobDetailSerializer(job).data,
+        }
+        if message:
+            payload["message"] = message
+        async_to_sync(channel_layer.group_send)(
+            f"job_{job.id}",
+            {"type": "job_update", "payload": payload},
+        )
+    except Exception:
+        logger.exception("[job=%s] WebSocket broadcast failed for event=%s", job.id, event_type)
 
 
 def _check_image_sharpness(img: Image.Image) -> float:
@@ -75,9 +83,28 @@ def _check_image_sharpness(img: Image.Image) -> float:
     return float(stat.stddev[0])
 
 
+def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tuple[dict, Any]:
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return (json.loads(raw) if raw.strip() else {}), resp.headers
+    except urllib.error.HTTPError as err:
+        body = ""
+        try:
+            body = err.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        logger.error("%s HTTP %s from %s -> body=%s", label, err.code, req.full_url, body)
+        raise RuntimeError(f"{label} HTTP {err.code}: {body or err.reason}") from err
+    except urllib.error.URLError as err:
+        logger.error("%s URL error reaching %s -> %s", label, req.full_url, err.reason)
+        raise RuntimeError(f"{label} connection error ({req.full_url}): {err.reason}") from err
+
+
 def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | None) -> str:
     engine = active_config.ocr_engine if active_config else LlmPromptConfig.OcrEngine.VISION_LLM
     b64 = base64.b64encode(raw_bytes).decode("ascii")
+    logger.info("Extracting OCR -> engine=%s image_bytes=%d", engine, len(raw_bytes))
 
     if engine == LlmPromptConfig.OcrEngine.AZURE_DOC_INTEL:
         endpoint = (
@@ -87,29 +114,33 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
         api_key = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_KEY", "").strip()
         model_id = (active_config.azure_doc_model_id if active_config else "prebuilt-layout") or "prebuilt-layout"
         submit_url = f"{endpoint}/documentintelligence/documentModels/{model_id}:analyze?api-version=2024-11-30&outputContentFormat=markdown"
+        logger.info("Azure OCR request -> url=%s model=%s has_key=%s", submit_url, model_id, bool(api_key))
         req = urllib.request.Request(
             submit_url,
             data=json.dumps({"base64Source": b64}).encode("utf-8"),
             headers={"Content-Type": "application/json", "Ocp-Apim-Subscription-Key": api_key},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            op_loc = resp.headers.get("operation-location")
+        _, headers = _urlopen_json(req, timeout=60, label="Azure Document Intelligence submit")
+        op_loc = headers.get("operation-location")
+        if not op_loc:
+            raise RuntimeError("Azure Document Intelligence missing operation-location header")
         for _ in range(60):
             time.sleep(0.8)
             poll_req = urllib.request.Request(op_loc, headers={"Ocp-Apim-Subscription-Key": api_key})
-            with urllib.request.urlopen(poll_req, timeout=30) as poll_resp:
-                poll_data = json.loads(poll_resp.read().decode("utf-8"))
+            poll_data, _ = _urlopen_json(poll_req, timeout=30, label="Azure Document Intelligence poll")
             if poll_data.get("status") == "succeeded":
                 return (poll_data.get("analyzeResult") or {}).get("content", "").strip()
             if poll_data.get("status") == "failed":
-                raise RuntimeError("Azure Document Intelligence OCR failed")
+                logger.error("Azure Document Intelligence failed -> %s", poll_data.get("error"))
+                raise RuntimeError(f"Azure Document Intelligence OCR failed: {poll_data.get('error')}")
         raise TimeoutError("Azure OCR polling timed out")
 
     if engine == LlmPromptConfig.OcrEngine.GOOGLE_VISION:
         api_key = os.getenv("GOOGLE_CLOUD_VISION_API_KEY", "").strip()
         feature = (active_config.google_vision_feature if active_config else "DOCUMENT_TEXT_DETECTION") or "DOCUMENT_TEXT_DETECTION"
         hints = [h.strip() for h in ((active_config.google_vision_language_hints if active_config else "fa, en").split(",")) if h.strip()]
+        logger.info("Google Vision OCR request -> feature=%s hints=%s has_key=%s", feature, hints, bool(api_key))
         payload = {
             "requests": [{
                 "image": {"content": b64},
@@ -123,31 +154,40 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
             headers={"Content-Type": "application/json", "X-Goog-Api-Key": api_key},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data, _ = _urlopen_json(req, timeout=60, label="Google Vision")
         first = (data.get("responses") or [{}])[0]
+        if first.get("error"):
+            logger.error("Google Vision response error -> %s", first.get("error"))
+            raise RuntimeError(f"Google Vision error: {first.get('error')}")
         return ((first.get("fullTextAnnotation") or {}).get("text") or "").strip()
 
     if engine == LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR:
         url = (active_config.local_ocr_url if active_config else "") or os.getenv("LOCAL_OCR_URL", "http://ocr-service:8866/ocr")
         local_engine = (active_config.local_ocr_engine if active_config else "paddleocr") or "paddleocr"
         langs = [l.strip() for l in ((active_config.local_ocr_languages if active_config else "fa,en").split(",")) if l.strip()]
+        logger.info("Local OCR request -> url=%s engine=%s langs=%s", url, local_engine, langs)
         req = urllib.request.Request(
             url,
             data=json.dumps({"image_base64": b64, "engine": local_engine, "languages": langs, "use_table_structure": True, "reconstruct_lines": True}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data, _ = _urlopen_json(req, timeout=90, label="Local OCR Service")
         return str(data.get("extracted_text") or data.get("text") or "").strip()
 
+    logger.info("Running pytesseract fallback OCR (lang=fas+eng)")
     img = Image.open(io.BytesIO(raw_bytes))
     return pytesseract.image_to_string(img, lang="fas+eng").strip()
 
 
 @shared_task(bind=True, max_retries=2)
 def process_lab_report_job(self, job_id: str) -> None:
+    logger.info(
+        "[job=%s] Starting process_lab_report_job (USE_SQLITE=%s, USE_LOCAL_STORAGE=%s)",
+        job_id,
+        getattr(settings, "USE_SQLITE", False),
+        getattr(settings, "USE_LOCAL_STORAGE", False),
+    )
     job = AnalysisJob.objects.get(id=job_id)
     job.status = AnalysisJob.Status.PROCESSING
     job.stage = "ocr"
@@ -158,6 +198,12 @@ def process_lab_report_job(self, job_id: str) -> None:
 
     try:
         active_config = LlmPromptConfig.objects.filter(is_active=True).order_by("-updated_at").first()
+        logger.info(
+            "[job=%s] Loaded config -> has_active_config=%s ocr_engine=%s",
+            job_id,
+            bool(active_config),
+            active_config.ocr_engine if active_config else "default",
+        )
         extracted_pages: list[str] = []
         pages_meta = list(job.pages_meta or [])
         total = len(job.image_keys)
@@ -168,11 +214,14 @@ def process_lab_report_job(self, job_id: str) -> None:
             job.save(update_fields=["current_page", "progress", "updated_at"])
             _broadcast(job, "ocr:page_started", f"صفحه {idx} از {total} — در حال استخراج متن...")
 
+            logger.info("[job=%s] Page %d/%d downloading key=%s", job_id, idx, total, key)
             raw_bytes = download_report_image(key)
             img = Image.open(io.BytesIO(raw_bytes))
             sharpness = _check_image_sharpness(img)
+            logger.info("[job=%s] Page %d/%d image=%dx%d sharpness=%.2f", job_id, idx, total, img.width, img.height, sharpness)
 
             if sharpness < 8.0:
+                logger.warning("[job=%s] Page %d/%d skipped (blurry, sharpness=%.2f < 8.0)", job_id, idx, total, sharpness)
                 if idx - 1 < len(pages_meta):
                     pages_meta[idx - 1]["status"] = "skipped"
                     pages_meta[idx - 1]["skipReasonFa"] = "تصویر تار یا غیرقابل خواندن است."
@@ -182,7 +231,9 @@ def process_lab_report_job(self, job_id: str) -> None:
                 continue
 
             text = _extract_ocr_with_engine(raw_bytes, active_config)
+            logger.info("[job=%s] Page %d/%d OCR extracted chars=%d", job_id, idx, total, len(text))
             if len(text) < 25:
+                logger.warning("[job=%s] Page %d/%d skipped (too few chars=%d < 25)", job_id, idx, total, len(text))
                 if idx - 1 < len(pages_meta):
                     pages_meta[idx - 1]["status"] = "skipped"
                     pages_meta[idx - 1]["skipReasonFa"] = "متن آزمایش معتبری در تصویر یافت نشد."
@@ -228,6 +279,15 @@ def process_lab_report_job(self, job_id: str) -> None:
             )
             rendered_prompt = _render_general_prompt(prompt_template, job, combined_ocr)
 
+        logger.info(
+            "[job=%s] Calling LLM -> base_url=%s model=%s has_key=%s is_trisomy=%s ocr_chars=%d",
+            job_id,
+            base_url,
+            model_name,
+            bool(settings.LLM_API_KEY),
+            is_trisomy,
+            len(combined_ocr),
+        )
         client = OpenAI(base_url=base_url, api_key=settings.LLM_API_KEY)
         job.stage = "ai_insights"
         job.progress = 85
@@ -247,7 +307,9 @@ def process_lab_report_job(self, job_id: str) -> None:
             response_format={"type": "json_object"},
         )
 
-        result_json = json.loads(completion.choices[0].message.content)
+        raw_ai_content = completion.choices[0].message.content
+        logger.info("[job=%s] LLM response received (chars=%d)", job_id, len(raw_ai_content or ""))
+        result_json = json.loads(raw_ai_content)
         if is_trisomy:
             all_rows = list(result_json.get("main_results") or []) + list(result_json.get("additional_results") or [])
             high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
@@ -270,9 +332,11 @@ def process_lab_report_job(self, job_id: str) -> None:
         job.save()
 
         AuditEvent.objects.create(job=job, event_type="job_completed", detail={"score": score})
+        logger.info("[job=%s] Job completed successfully (score=%s)", job_id, score)
         _broadcast(job, "job:done")
 
     except Exception as exc:
+        logger.exception("[job=%s] process_lab_report_job failed: %s", job_id, exc)
         job.status = AnalysisJob.Status.FAILED
         job.stage = "failed"
         job.error_message = str(exc)

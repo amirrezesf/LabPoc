@@ -52,16 +52,26 @@ TEMPLATES = [
     },
 ]
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("POSTGRES_DB", "labpoc"),
-        "USER": os.getenv("POSTGRES_USER", "labpoc"),
-        "PASSWORD": os.getenv("POSTGRES_PASSWORD", "labpoc_secret"),
-        "HOST": os.getenv("POSTGRES_HOST", "postgres"),
-        "PORT": os.getenv("POSTGRES_PORT", "5432"),
+USE_SQLITE = os.getenv("USE_SQLITE", "False").lower() == "true"
+
+if USE_SQLITE:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+        }
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.getenv("POSTGRES_DB", "labpoc"),
+            "USER": os.getenv("POSTGRES_USER", "labpoc"),
+            "PASSWORD": os.getenv("POSTGRES_PASSWORD", "labpoc_secret"),
+            "HOST": os.getenv("POSTGRES_HOST", "postgres"),
+            "PORT": os.getenv("POSTGRES_PORT", "5432"),
+        }
+    }
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 
@@ -99,6 +109,9 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
+USE_LOCAL_STORAGE = os.getenv("USE_LOCAL_STORAGE", "False").lower() == "true"
+MEDIA_ROOT = BASE_DIR / "media"
+
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
@@ -109,3 +122,31 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "local-llm-key")
 LLM_MODEL = os.getenv("LLM_MODEL", "nmotron-opencode")
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "labpoc": {
+            "format": "%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "labpoc",
+        },
+    },
+    "loggers": {
+        "analysis": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "labpoc": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}

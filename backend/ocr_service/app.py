@@ -1,13 +1,26 @@
 import base64
 import io
+import logging
 import os
 import re
+import sys
+import time
 from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException
 from PIL import Image
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("ocr_service")
+if not logger.handlers:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [ocr-service] %(levelname)s: %(message)s")
+    )
+    logger.addHandler(handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 app = FastAPI(title="LabPoc Local OCR Service (PaddleOCR & EasyOCR)", version="1.0.0")
 
@@ -106,12 +119,18 @@ def _get_paddle_ocr(lang: str, use_gpu: bool):
 
     key = f"{lang}:{use_gpu}"
     if key not in _PADDLE_CACHE:
-        _PADDLE_CACHE[key] = PaddleOCR(
-            lang=lang,
-            engine="onnxruntime",
-            device="cpu",
-            use_textline_orientation=True,
-        )
+        logger.info("Initializing PaddleOCR model (lang=%s, engine=onnxruntime, device=cpu, use_gpu=%s)...", lang, use_gpu)
+        try:
+            _PADDLE_CACHE[key] = PaddleOCR(
+                lang=lang,
+                engine="onnxruntime",
+                device="cpu",
+                use_textline_orientation=True,
+            )
+            logger.info("PaddleOCR initialized and cached for key=%s", key)
+        except Exception:
+            logger.exception("Failed to initialize PaddleOCR (key=%s)", key)
+            raise
     return _PADDLE_CACHE[key]
 
 
@@ -120,12 +139,18 @@ def _get_paddle_structure(lang: str, use_gpu: bool):
 
     key = f"table:{lang}:{use_gpu}"
     if key not in _PADDLE_TABLE_CACHE:
-        _PADDLE_TABLE_CACHE[key] = PPStructureV3(
-            lang=lang,
-            engine="onnxruntime",
-            device="cpu",
-            use_table_recognition=True,
-        )
+        logger.info("Initializing PPStructureV3 model (lang=%s, engine=onnxruntime, device=cpu, use_gpu=%s)...", lang, use_gpu)
+        try:
+            _PADDLE_TABLE_CACHE[key] = PPStructureV3(
+                lang=lang,
+                engine="onnxruntime",
+                device="cpu",
+                use_table_recognition=True,
+            )
+            logger.info("PPStructureV3 initialized and cached for key=%s", key)
+        except Exception:
+            logger.exception("Failed to initialize PPStructureV3 (key=%s)", key)
+            raise
     return _PADDLE_TABLE_CACHE[key]
 
 
@@ -134,7 +159,13 @@ def _get_easyocr_reader(languages: list[str], use_gpu: bool):
 
     key = f"{','.join(sorted(languages))}:{use_gpu}"
     if key not in _EASYOCR_CACHE:
-        _EASYOCR_CACHE[key] = easyocr.Reader(languages, gpu=use_gpu)
+        logger.info("Initializing EasyOCR reader (languages=%s, use_gpu=%s)...", languages, use_gpu)
+        try:
+            _EASYOCR_CACHE[key] = easyocr.Reader(languages, gpu=use_gpu)
+            logger.info("EasyOCR reader initialized and cached for key=%s", key)
+        except Exception:
+            logger.exception("Failed to initialize EasyOCR reader (key=%s)", key)
+            raise
     return _EASYOCR_CACHE[key]
 
 
@@ -150,12 +181,14 @@ class OcrRequest(BaseModel):
 
 @app.get("/health")
 def health():
+    engines = {
+        "paddleocr": _is_installed("paddleocr"),
+        "easyocr": _is_installed("easyocr"),
+    }
+    logger.info("GET /health -> engines=%s", engines)
     return {
         "ok": True,
-        "engines": {
-            "paddleocr": _is_installed("paddleocr"),
-            "easyocr": _is_installed("easyocr"),
-        },
+        "engines": engines,
     }
 
 
@@ -164,79 +197,107 @@ def run_ocr(
     req: OcrRequest,
     authorization: str | None = Header(default=None),
 ):
+    started = time.perf_counter()
+    logger.info(
+        "POST /ocr received -> engine=%s languages=%s table_structure=%s reconstruct_lines=%s use_gpu=%s mime=%s b64_len=%d",
+        req.engine,
+        req.languages,
+        req.use_table_structure,
+        req.reconstruct_lines,
+        req.use_gpu,
+        req.mime_type,
+        len(req.image_base64 or ""),
+    )
+
     expected_token = os.getenv("LOCAL_OCR_API_KEY", "").strip()
     if expected_token:
         provided = (authorization or "").replace("Bearer ", "").strip()
         if provided != expected_token:
+            logger.warning("POST /ocr rejected: invalid or missing Bearer token (provided=%s)", bool(provided))
             raise HTTPException(status_code=401, detail="Invalid OCR service token.")
 
     try:
         raw_bytes = base64.b64decode(req.image_base64)
         image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         img_np = np.array(image)
+        logger.info("Decoded image -> bytes=%d shape=%s", len(raw_bytes), img_np.shape)
     except Exception as exc:
+        logger.exception("Failed to decode image payload")
         raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}")
 
     lines: list[dict[str, Any]] = []
     confidences: list[float] = []
     table_chunks: list[str] = []
 
-    if req.engine == "easyocr":
-        if not _is_installed("easyocr"):
-            raise HTTPException(status_code=503, detail="easyocr is not installed.")
-        langs = req.languages or ["fa", "en"]
-        reader = _get_easyocr_reader(langs, req.use_gpu)
-        results = reader.readtext(img_np, detail=1, paragraph=False)
-        for bbox, text, conf in results:
-            clean = str(text or "").strip()
-            if not clean:
-                continue
-            c = float(conf)
-            confidences.append(c)
-            lines.append(
-                {
-                    "text": clean,
-                    "confidence": c,
-                    "bbox": [[float(pt[0]), float(pt[1])] for pt in bbox],
-                }
-            )
-    else:
-        if not _is_installed("paddleocr"):
-            raise HTTPException(status_code=503, detail="paddleocr is not installed.")
-        paddle_lang = "fa" if any(l.lower().startswith("fa") for l in req.languages) else "en"
+    try:
+        if req.engine == "easyocr":
+            if not _is_installed("easyocr"):
+                logger.error("EasyOCR requested but easyocr package is not installed")
+                raise HTTPException(status_code=503, detail="easyocr is not installed.")
+            langs = req.languages or ["fa", "en"]
+            reader = _get_easyocr_reader(langs, req.use_gpu)
+            logger.info("Running EasyOCR readtext (langs=%s)...", langs)
+            results = reader.readtext(img_np, detail=1, paragraph=False)
+            for bbox, text, conf in results:
+                clean = str(text or "").strip()
+                if not clean:
+                    continue
+                c = float(conf)
+                confidences.append(c)
+                lines.append(
+                    {
+                        "text": clean,
+                        "confidence": c,
+                        "bbox": [[float(pt[0]), float(pt[1])] for pt in bbox],
+                    }
+                )
+        else:
+            if not _is_installed("paddleocr"):
+                logger.error("PaddleOCR requested but paddleocr package is not installed")
+                raise HTTPException(status_code=503, detail="paddleocr is not installed.")
+            paddle_lang = "fa" if any(l.lower().startswith("fa") for l in req.languages) else "en"
 
-        if req.use_table_structure:
-            try:
-                struct_engine = _get_paddle_structure(paddle_lang, req.use_gpu)
-                for region in struct_engine.predict(img_np):
-                    html = str(region.get("html") or "").strip()
-                    if html:
-                        table_chunks.append(html)
-                    markdown = str(region.get("markdown") or "").strip()
-                    if markdown:
-                        table_chunks.append(markdown)
-            except Exception:
-                table_chunks = []
+            if req.use_table_structure:
+                try:
+                    struct_engine = _get_paddle_structure(paddle_lang, req.use_gpu)
+                    logger.info("Running PPStructureV3.predict (lang=%s)...", paddle_lang)
+                    for region in struct_engine.predict(img_np):
+                        html = str(region.get("html") or "").strip()
+                        if html:
+                            table_chunks.append(html)
+                        markdown = str(region.get("markdown") or "").strip()
+                        if markdown:
+                            table_chunks.append(markdown)
+                    logger.info("PPStructureV3 produced %d table chunks", len(table_chunks))
+                except Exception:
+                    logger.exception("PPStructureV3 failed; falling back to PaddleOCR.predict")
+                    table_chunks = []
 
-        if not lines and not table_chunks:
-            ocr = _get_paddle_ocr(paddle_lang, req.use_gpu)
-            result = ocr.predict(img_np) or []
-            for page in result:
-                texts = page.get("rec_texts") or []
-                scores = page.get("rec_scores") or []
-                boxes = page.get("rec_polys") or page.get("dt_polys") or []
-                for index, text in enumerate(texts):
-                    clean = str(text or "").strip()
-                    if not clean:
-                        continue
-                    c = float(scores[index]) if index < len(scores) else 0.85
-                    confidences.append(c)
-                    item: dict[str, Any] = {"text": clean, "confidence": c}
-                    if index < len(boxes):
-                        item["bbox"] = [
-                            [float(pt[0]), float(pt[1])] for pt in boxes[index]
-                        ]
-                    lines.append(item)
+            if not lines and not table_chunks:
+                ocr = _get_paddle_ocr(paddle_lang, req.use_gpu)
+                logger.info("Running PaddleOCR.predict (lang=%s)...", paddle_lang)
+                result = ocr.predict(img_np) or []
+                for page in result:
+                    texts = page.get("rec_texts") or []
+                    scores = page.get("rec_scores") or []
+                    boxes = page.get("rec_polys") or page.get("dt_polys") or []
+                    for index, text in enumerate(texts):
+                        clean = str(text or "").strip()
+                        if not clean:
+                            continue
+                        c = float(scores[index]) if index < len(scores) else 0.85
+                        confidences.append(c)
+                        item: dict[str, Any] = {"text": clean, "confidence": c}
+                        if index < len(boxes):
+                            item["bbox"] = [
+                                [float(pt[0]), float(pt[1])] for pt in boxes[index]
+                            ]
+                        lines.append(item)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Unhandled OCR execution error (engine=%s)", req.engine)
+        raise HTTPException(status_code=500, detail=f"OCR execution failed ({req.engine}): {exc}")
 
     if table_chunks:
         text_part = (
@@ -254,6 +315,16 @@ def run_ocr(
         int(round((sum(confidences) / len(confidences)) * 100))
         if confidences
         else (85 if len(extracted_text) >= 20 else 15)
+    )
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(
+        "POST /ocr completed -> engine=%s lines=%d table_chunks=%d chars=%d quality=%d elapsed=%dms",
+        req.engine,
+        len(lines),
+        len(table_chunks),
+        len(extracted_text),
+        quality_score,
+        elapsed_ms,
     )
 
     return {
