@@ -41,7 +41,7 @@ import {
   type TrisomyTestType,
 } from './src/types/lab.ts';
 
-const PORT = 3000;
+const PORT = 4404;
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -593,9 +593,9 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '127.0.0.1', () => {
     const active = getLlmSettings();
-    console.log(`LabPoc server listening on http://0.0.0.0:${PORT}`);
+    console.log(`LabPoc server listening on http://127.0.0.1:${PORT}`);
     console.info('[LabPoc:Startup] Config ->', {
       nodeEnv: process.env.NODE_ENV || 'development',
       ocrEngine: active.ocrEngine,

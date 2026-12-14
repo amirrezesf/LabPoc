@@ -22,7 +22,7 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 logger.propagate = False
 
-app = FastAPI(title="LabPoc Local OCR Service (PaddleOCR & EasyOCR)", version="1.0.0")
+app = FastAPI(title="LabPoc Local OCR Service (PaddleOCR & EasyOCR)", version="1.1.0")
 
 _PADDLE_CACHE: dict[str, Any] = {}
 _PADDLE_TABLE_CACHE: dict[str, Any] = {}
@@ -35,6 +35,56 @@ def _is_installed(module_name: str) -> bool:
         return True
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# GPU / CUDA detection
+# ---------------------------------------------------------------------------
+def _paddle_cuda_available() -> bool:
+    """True only if paddlepaddle-gpu is installed AND a CUDA device is visible."""
+    try:
+        import paddle
+
+        return bool(
+            paddle.device.is_compiled_with_cuda()
+            and paddle.device.cuda.device_count() > 0
+        )
+    except Exception:
+        return False
+
+
+def _torch_cuda_available() -> bool:
+    """True only if a CUDA-enabled PyTorch is installed AND a CUDA device is visible."""
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _resolve_paddle_device(use_gpu: bool) -> str:
+    """Return 'gpu:0' if the caller wants GPU and CUDA is usable, else 'cpu'."""
+    if use_gpu:
+        if _paddle_cuda_available():
+            return "gpu:0"
+        logger.warning(
+            "use_gpu=True but Paddle CUDA is not available "
+            "(install paddlepaddle-gpu and check drivers); falling back to CPU."
+        )
+    return "cpu"
+
+
+def _resolve_easyocr_gpu(use_gpu: bool) -> bool:
+    """Return True if the caller wants GPU and CUDA-enabled torch can see a device."""
+    if use_gpu:
+        if _torch_cuda_available():
+            return True
+        logger.warning(
+            "use_gpu=True but torch CUDA is not available "
+            "(install a CUDA build of PyTorch and check drivers); falling back to CPU."
+        )
+    return False
 
 
 def _is_predominantly_rtl(text: str) -> bool:
@@ -114,18 +164,28 @@ def _reconstruct_table_lines(items: list[dict[str, Any]]) -> str:
     return "\n".join(out_lines)
 
 
+def _paddle_backend_kwargs(device: str) -> dict[str, Any]:
+    """
+    GPU  -> native Paddle backend on CUDA (requires paddlepaddle-gpu).
+    CPU  -> ONNX Runtime backend (same behavior as before).
+    """
+    if device.startswith("gpu"):
+        return {"device": device}
+    return {"engine": "onnxruntime", "device": "cpu"}
+
+
 def _get_paddle_ocr(lang: str, use_gpu: bool):
     from paddleocr import PaddleOCR
 
-    key = f"{lang}:{use_gpu}"
+    device = _resolve_paddle_device(use_gpu)
+    key = f"{lang}:{device}"
     if key not in _PADDLE_CACHE:
-        logger.info("Initializing PaddleOCR model (lang=%s, engine=onnxruntime, device=cpu, use_gpu=%s)...", lang, use_gpu)
+        logger.info("Initializing PaddleOCR model (lang=%s, device=%s)...", lang, device)
         try:
             _PADDLE_CACHE[key] = PaddleOCR(
                 lang=lang,
-                engine="onnxruntime",
-                device="cpu",
                 use_textline_orientation=True,
+                **_paddle_backend_kwargs(device),
             )
             logger.info("PaddleOCR initialized and cached for key=%s", key)
         except Exception:
@@ -137,15 +197,15 @@ def _get_paddle_ocr(lang: str, use_gpu: bool):
 def _get_paddle_structure(lang: str, use_gpu: bool):
     from paddleocr import PPStructureV3
 
-    key = f"table:{lang}:{use_gpu}"
+    device = _resolve_paddle_device(use_gpu)
+    key = f"table:{lang}:{device}"
     if key not in _PADDLE_TABLE_CACHE:
-        logger.info("Initializing PPStructureV3 model (lang=%s, engine=onnxruntime, device=cpu, use_gpu=%s)...", lang, use_gpu)
+        logger.info("Initializing PPStructureV3 model (lang=%s, device=%s)...", lang, device)
         try:
             _PADDLE_TABLE_CACHE[key] = PPStructureV3(
                 lang=lang,
-                engine="onnxruntime",
-                device="cpu",
                 use_table_recognition=True,
+                **_paddle_backend_kwargs(device),
             )
             logger.info("PPStructureV3 initialized and cached for key=%s", key)
         except Exception:
@@ -157,11 +217,12 @@ def _get_paddle_structure(lang: str, use_gpu: bool):
 def _get_easyocr_reader(languages: list[str], use_gpu: bool):
     import easyocr
 
-    key = f"{','.join(sorted(languages))}:{use_gpu}"
+    gpu = _resolve_easyocr_gpu(use_gpu)
+    key = f"{','.join(sorted(languages))}:{gpu}"
     if key not in _EASYOCR_CACHE:
-        logger.info("Initializing EasyOCR reader (languages=%s, use_gpu=%s)...", languages, use_gpu)
+        logger.info("Initializing EasyOCR reader (languages=%s, gpu=%s)...", languages, gpu)
         try:
-            _EASYOCR_CACHE[key] = easyocr.Reader(languages, gpu=use_gpu)
+            _EASYOCR_CACHE[key] = easyocr.Reader(languages, gpu=gpu)
             logger.info("EasyOCR reader initialized and cached for key=%s", key)
         except Exception:
             logger.exception("Failed to initialize EasyOCR reader (key=%s)", key)
@@ -172,11 +233,11 @@ def _get_easyocr_reader(languages: list[str], use_gpu: bool):
 class OcrRequest(BaseModel):
     image_base64: str
     mime_type: str = "image/jpeg"
-    engine: Literal["paddleocr", "easyocr"] = "paddleocr"
+    engine: Literal["paddleocr", "easyocr"] = "easyocr"
     languages: list[str] = Field(default_factory=lambda: ["fa", "en"])
     use_table_structure: bool = True
     reconstruct_lines: bool = True
-    use_gpu: bool = False
+    use_gpu: bool = True  # True -> use CUDA if available, otherwise CPU
 
 
 @app.get("/health")
@@ -185,10 +246,15 @@ def health():
         "paddleocr": _is_installed("paddleocr"),
         "easyocr": _is_installed("easyocr"),
     }
-    logger.info("GET /health -> engines=%s", engines)
+    cuda = {
+        "paddle": _paddle_cuda_available(),
+        "torch": _torch_cuda_available(),
+    }
+    logger.info("GET /health -> engines=%s cuda=%s", engines, cuda)
     return {
         "ok": True,
         "engines": engines,
+        "cuda": cuda,
     }
 
 
