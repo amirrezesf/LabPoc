@@ -14,6 +14,7 @@ urlpatterns = [
     path("api/auth/bootstrap-operator/", views.auth_bootstrap_operator, name="auth-bootstrap-operator"),
     path("api/auth/register/", views.auth_register, name="auth-register"),
     path("api/auth/login/", views.auth_login, name="auth-login"),
+    path("api/auth/refresh/", views.auth_refresh, name="auth-refresh"),
     path("api/auth/me/", views.auth_me, name="auth-me"),
     path("api/auth/logout/", views.auth_logout, name="auth-logout"),
     path("api/billing/plans/", views.billing_plans, name="billing-plans"),

@@ -9,10 +9,12 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  ACCESS_TOKEN_TTL_SECONDS,
   BILLING_PLANS,
   bootstrapOperator,
   consumeAnalysisEntitlement,
   createAuthToken,
+  createRefreshToken,
   createUserByOperator,
   getAuthStatus,
   getUserById,
@@ -22,8 +24,10 @@ import {
   loginUser,
   purchasePlanForPatient,
   registerPatient,
+  REFRESH_TOKEN_TTL_SECONDS,
   toPublicUser,
   verifyAuthToken,
+  verifyRefreshToken,
   type StoredUserRecord,
 } from './server/authStore.ts';
 import { testOcrConnection } from './server/ocrProviders.ts';
@@ -173,6 +177,12 @@ function createDynamicDjangoHttpProxy(): express.RequestHandler {
     const transport = targetUrl.protocol === 'https:' ? https : http;
     const upstreamPath = req.originalUrl || req.url;
     const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    if (req.headers.host && !headers['x-forwarded-host']) {
+      headers['x-forwarded-host'] = req.headers.host;
+    }
+    if (!headers['x-forwarded-proto']) {
+      headers['x-forwarded-proto'] = req.protocol || 'http';
+    }
     headers.host = targetUrl.host;
     if (req.socket.remoteAddress) {
       headers['x-forwarded-for'] = req.headers['x-forwarded-for']
@@ -191,8 +201,19 @@ function createDynamicDjangoHttpProxy(): express.RequestHandler {
       },
       (proxyRes) => {
         res.status(proxyRes.statusCode || 502);
+        const httpsProxy = isHttpsRequest(req);
         for (const [key, value] of Object.entries(proxyRes.headers)) {
-          if (value !== undefined) {
+          if (value === undefined) continue;
+          if (key.toLowerCase() === 'set-cookie' && httpsProxy && Array.isArray(value)) {
+            res.setHeader(
+              key,
+              value.map((cookieStr) =>
+                /SameSite=None/i.test(cookieStr) && !/;\s*Partitioned\b/i.test(cookieStr)
+                  ? `${cookieStr}; Partitioned`
+                  : cookieStr
+              )
+            );
+          } else {
             res.setHeader(key, value);
           }
         }
@@ -259,6 +280,107 @@ function cleanupUploadedFiles(files: Express.Multer.File[]) {
   }
 }
 
+const ACCESS_COOKIE_NAME = 'labpoc_access';
+const REFRESH_COOKIE_NAME = 'labpoc_refresh';
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: http.IncomingMessage | express.Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedProto === 'https') return true;
+  if ('secure' in req && typeof req.secure === 'boolean' && req.secure) return true;
+  const sock = req.socket as { encrypted?: boolean } | undefined;
+  return Boolean(sock && sock.encrypted);
+}
+
+function buildCookieHeader(
+  name: string,
+  value: string,
+  maxAgeSeconds: number,
+  isHttps: boolean,
+  expired = false
+): string {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    `Max-Age=${expired ? 0 : maxAgeSeconds}`,
+    ...(expired ? ['Expires=Thu, 01 Jan 1970 00:00:00 GMT'] : []),
+    'HttpOnly',
+  ];
+  if (isHttps) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setAuthCookies(
+  req: express.Request,
+  res: express.Response,
+  accessToken: string,
+  refreshToken: string
+): void {
+  const isHttps = isHttpsRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildCookieHeader(ACCESS_COOKIE_NAME, accessToken, ACCESS_TOKEN_TTL_SECONDS, isHttps),
+    buildCookieHeader(REFRESH_COOKIE_NAME, refreshToken, REFRESH_TOKEN_TTL_SECONDS, isHttps),
+  ]);
+}
+
+function clearAuthCookies(req: express.Request, res: express.Response): void {
+  const isHttps = isHttpsRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildCookieHeader(ACCESS_COOKIE_NAME, '', 0, isHttps, true),
+    buildCookieHeader(REFRESH_COOKIE_NAME, '', 0, isHttps, true),
+  ]);
+}
+
+function verifyCookieCsrf(req: express.Request): boolean {
+  const requestedWith = String(req.headers['x-requested-with'] || '').trim();
+  if (requestedWith.length > 0) {
+    return true;
+  }
+
+  const expectedHost = String(
+    req.headers['x-forwarded-host'] || req.headers.host || ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  const originOrReferer = String(req.headers.origin || req.headers.referer || '').trim();
+  if (!originOrReferer || !expectedHost) {
+    return false;
+  }
+
+  try {
+    const parsedOrigin = new URL(originOrReferer);
+    return parsedOrigin.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
 function extractBearerToken(req: express.Request): string | null {
   const header = req.headers.authorization;
   if (!header || typeof header !== 'string') return null;
@@ -271,7 +393,13 @@ function requireAuth(
   res: express.Response,
   next: express.NextFunction
 ) {
-  const token = extractBearerToken(req);
+  const bearerToken = extractBearerToken(req);
+  const cookieToken = !bearerToken
+    ? parseCookies(req.headers.cookie)[ACCESS_COOKIE_NAME] || null
+    : null;
+  const token = bearerToken || cookieToken;
+  const usedCookie = !bearerToken && Boolean(cookieToken);
+
   if (!token) {
     res.status(401).json({
       error: 'برای دسترسی به این بخش باید وارد حساب کاربری خود شوید.',
@@ -279,7 +407,20 @@ function requireAuth(
     });
     return;
   }
-  const user = verifyAuthToken(token);
+
+  if (
+    usedCookie &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+    !verifyCookieCsrf(req)
+  ) {
+    res.status(403).json({
+      error: 'درخواست نامعتبر است.',
+      code: 'CSRF_FAILED',
+    });
+    return;
+  }
+
+  const user = verifyAuthToken(token, 'access');
   if (!user) {
     res.status(401).json({
       error: 'نشست کاربری شما منقضی یا نامعتبر است. لطفاً دوباره وارد شوید.',
@@ -312,6 +453,7 @@ function requireOperator(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use('/api', createDynamicDjangoHttpProxy());
   app.use(express.json({ limit: '2mb' }));
 
@@ -379,11 +521,16 @@ async function startServer() {
             type?: string;
             token?: string;
           };
-          if (parsed.type !== 'auth' || typeof parsed.token !== 'string') {
+          const cookieAccessToken = parseCookies(_req.headers.cookie)[ACCESS_COOKIE_NAME];
+          const frameToken =
+            typeof parsed.token === 'string' && parsed.token && parsed.token !== 'cookie'
+              ? parsed.token
+              : cookieAccessToken;
+          if (parsed.type !== 'auth' || !frameToken) {
             ws.close(4001, 'Authentication required');
             return;
           }
-          const user = verifyAuthToken(parsed.token);
+          const user = verifyAuthToken(frameToken, 'access');
           if (!user) {
             ws.close(4001, 'Invalid token');
             return;
@@ -461,8 +608,15 @@ async function startServer() {
       const djangoBackendUrl = getDjangoBackendUrl();
       if (djangoBackendUrl) {
         const upstreamUrl = `${resolveUpstreamWsBase(djangoBackendUrl)}${url.pathname}${url.search}`;
+        const wsHeaders: Record<string, string> = {};
+        if (req.headers.cookie) {
+          wsHeaders.cookie = req.headers.cookie;
+        }
+        if (req.headers.origin) {
+          wsHeaders.origin = req.headers.origin;
+        }
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          const upstreamWs = new WebSocket(upstreamUrl);
+          const upstreamWs = new WebSocket(upstreamUrl, { headers: wsHeaders });
           const pendingMessages: Array<{ data: Buffer | string; isBinary: boolean }> = [];
 
           clientWs.on('message', (data, isBinary) => {
@@ -545,8 +699,12 @@ async function startServer() {
       return;
     }
     const token = createAuthToken(result.user);
+    const refreshToken = createRefreshToken(result.user);
+    setAuthCookies(req, res, token, refreshToken);
     res.status(201).json({
       token,
+      accessExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
       user: toPublicUser(result.user),
     });
   });
@@ -563,8 +721,12 @@ async function startServer() {
       return;
     }
     const token = createAuthToken(result.user);
+    const refreshToken = createRefreshToken(result.user);
+    setAuthCookies(req, res, token, refreshToken);
     res.status(201).json({
       token,
+      accessExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
       user: toPublicUser(result.user),
     });
   });
@@ -586,17 +748,72 @@ async function startServer() {
       return;
     }
     const token = createAuthToken(result.user);
+    const refreshToken = createRefreshToken(result.user);
+    setAuthCookies(req, res, token, refreshToken);
     res.json({
       token,
+      accessExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
       user: toPublicUser(result.user),
     });
   });
 
-  app.get('/api/auth/me/', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: toPublicUser(req.authUser!) });
+  app.post('/api/auth/refresh/', (req, res) => {
+    if (!extractBearerToken(req) && !verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.', code: 'CSRF_FAILED' });
+      return;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const rawRefresh =
+      cookies[REFRESH_COOKIE_NAME] ||
+      (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '');
+
+    if (!rawRefresh) {
+      clearAuthCookies(req, res);
+      res.status(401).json({
+        error: 'نشست کاربری شما منقضی شده است. لطفاً دوباره وارد شوید.',
+        code: 'REFRESH_REQUIRED',
+      });
+      return;
+    }
+
+    const user = verifyRefreshToken(rawRefresh);
+    if (!user) {
+      clearAuthCookies(req, res);
+      res.status(401).json({
+        error: 'نشست کاربری شما منقضی شده است. لطفاً دوباره وارد شوید.',
+        code: 'INVALID_REFRESH_TOKEN',
+      });
+      return;
+    }
+
+    const accessToken = createAuthToken(user);
+    const rotatedRefresh = createRefreshToken(user);
+    setAuthCookies(req, res, accessToken, rotatedRefresh);
+    res.json({
+      token: accessToken,
+      accessExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
+      user: toPublicUser(user),
+    });
   });
 
-  app.post('/api/auth/logout/', requireAuth, (_req, res) => {
+  app.get('/api/auth/me/', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({
+      token: createAuthToken(req.authUser!),
+      accessExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
+      user: toPublicUser(req.authUser!),
+    });
+  });
+
+  app.post('/api/auth/logout/', (req, res) => {
+    if (!extractBearerToken(req) && req.headers.cookie && !verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'درخواست نامعتبر است.', code: 'CSRF_FAILED' });
+      return;
+    }
+    clearAuthCookies(req, res);
     res.status(204).send();
   });
 

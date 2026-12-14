@@ -17,7 +17,10 @@ const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
 
 // Runtime-only fallback signing key when SESSION_SECRET env var is not configured
 const RUNTIME_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const ACCESS_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+export const REFRESH_TOKEN_TTL_SECONDS = 5 * 24 * 60 * 60; // 5 days
+const ACCESS_TOKEN_TTL_MS = ACCESS_TOKEN_TTL_SECONDS * 1000;
+const REFRESH_TOKEN_TTL_MS = REFRESH_TOKEN_TTL_SECONDS * 1000;
 
 export interface StoredUserRecord {
   id: string;
@@ -228,7 +231,11 @@ export function listUsersForOperator(): UserPublic[] {
     .map(toPublicUser);
 }
 
-export function createAuthToken(user: StoredUserRecord): string {
+function signJwtToken(
+  user: StoredUserRecord,
+  tokenUse: 'access' | 'refresh',
+  ttlMs: number
+): string {
   const header = Buffer.from(
     JSON.stringify({ alg: 'HS256', typ: 'JWT' }),
     'utf8'
@@ -238,8 +245,10 @@ export function createAuthToken(user: StoredUserRecord): string {
     JSON.stringify({
       sub: user.id,
       role: user.role,
+      tokenUse,
+      ...(tokenUse === 'refresh' ? { jti: crypto.randomUUID() } : {}),
       iat: now,
-      exp: now + TOKEN_TTL_MS,
+      exp: now + ttlMs,
     }),
     'utf8'
   ).toString('base64url');
@@ -251,7 +260,18 @@ export function createAuthToken(user: StoredUserRecord): string {
   return `${signingInput}.${signature}`;
 }
 
-export function verifyAuthToken(token: string): StoredUserRecord | null {
+export function createAuthToken(user: StoredUserRecord): string {
+  return signJwtToken(user, 'access', ACCESS_TOKEN_TTL_MS);
+}
+
+export function createRefreshToken(user: StoredUserRecord): string {
+  return signJwtToken(user, 'refresh', REFRESH_TOKEN_TTL_MS);
+}
+
+export function verifyAuthToken(
+  token: string,
+  expectedUse: 'access' | 'refresh' = 'access'
+): StoredUserRecord | null {
   const trimmed = token.trim();
   const parts = trimmed.split('.');
   if (parts.length !== 3) return null;
@@ -279,10 +299,12 @@ export function verifyAuthToken(token: string): StoredUserRecord | null {
     ) as {
       sub?: string;
       role?: UserRole;
+      tokenUse?: 'access' | 'refresh';
       exp?: number;
     };
     if (
       !parsed.sub ||
+      parsed.tokenUse !== expectedUse ||
       typeof parsed.exp !== 'number' ||
       parsed.exp <= Date.now()
     ) {
@@ -294,6 +316,10 @@ export function verifyAuthToken(token: string): StoredUserRecord | null {
   } catch {
     return null;
   }
+}
+
+export function verifyRefreshToken(token: string): StoredUserRecord | null {
+  return verifyAuthToken(token, 'refresh');
 }
 
 export function bootstrapOperator(input: {

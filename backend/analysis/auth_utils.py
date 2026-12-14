@@ -8,6 +8,8 @@ import time
 from datetime import timedelta
 from typing import Any
 
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -18,7 +20,10 @@ from .models import PaymentRecord, UserProfile
 
 User = get_user_model()
 
-TOKEN_TTL_SECONDS = 12 * 60 * 60
+ACCESS_TOKEN_TTL_SECONDS = 24 * 60 * 60  # 24 hours
+REFRESH_TOKEN_TTL_SECONDS = 5 * 24 * 60 * 60  # 5 days
+ACCESS_COOKIE_NAME = "labpoc_access"
+REFRESH_COOKIE_NAME = "labpoc_refresh"
 
 BILLING_PLANS: list[dict[str, Any]] = [
     {
@@ -154,7 +159,7 @@ def to_public_user(user) -> dict[str, Any]:
     return payload
 
 
-def create_auth_token(user) -> str:
+def _sign_jwt_token(user, token_use: str, ttl_seconds: int) -> str:
     role = get_user_role(user)
     now_ms = int(time.time() * 1000)
     header = _b64url_encode(
@@ -162,16 +167,17 @@ def create_auth_token(user) -> str:
             "utf-8"
         )
     )
+    payload_dict: dict[str, Any] = {
+        "sub": str(user.id),
+        "role": role,
+        "tokenUse": token_use,
+        "iat": now_ms,
+        "exp": now_ms + ttl_seconds * 1000,
+    }
+    if token_use == "refresh":
+        payload_dict["jti"] = secrets.token_hex(16)
     payload = _b64url_encode(
-        json.dumps(
-            {
-                "sub": str(user.id),
-                "role": role,
-                "iat": now_ms,
-                "exp": now_ms + TOKEN_TTL_SECONDS * 1000,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
     )
     signing_input = f"{header}.{payload}".encode("utf-8")
     signature = _b64url_encode(
@@ -180,7 +186,15 @@ def create_auth_token(user) -> str:
     return f"{header}.{payload}.{signature}"
 
 
-def verify_auth_token(token: str):
+def create_auth_token(user) -> str:
+    return _sign_jwt_token(user, "access", ACCESS_TOKEN_TTL_SECONDS)
+
+
+def create_refresh_token(user) -> str:
+    return _sign_jwt_token(user, "refresh", REFRESH_TOKEN_TTL_SECONDS)
+
+
+def verify_auth_token(token: str, expected_use: str = "access"):
     parts = token.strip().split(".")
     if len(parts) != 3:
         return None
@@ -199,8 +213,14 @@ def verify_auth_token(token: str):
         decoded = json.loads(_b64url_decode(payload).decode("utf-8"))
         sub = decoded.get("sub")
         role = decoded.get("role")
+        token_use = decoded.get("tokenUse")
         exp = decoded.get("exp")
-        if not sub or not isinstance(exp, (int, float)) or exp <= int(time.time() * 1000):
+        if (
+            not sub
+            or token_use != expected_use
+            or not isinstance(exp, (int, float))
+            or exp <= int(time.time() * 1000)
+        ):
             return None
         user = User.objects.select_related("profile").filter(id=sub, is_active=True).first()
         if not user:
@@ -210,6 +230,70 @@ def verify_auth_token(token: str):
         return user
     except Exception:
         return None
+
+
+def verify_refresh_token(token: str):
+    return verify_auth_token(token, expected_use="refresh")
+
+
+def is_https_request(request) -> bool:
+    forwarded = str(request.META.get("HTTP_X_FORWARDED_PROTO", "")).split(",")[0].strip().lower()
+    if forwarded == "https":
+        return True
+    return bool(request.is_secure())
+
+
+def set_auth_cookies(request, response, access_token: str, refresh_token: str) -> None:
+    https_req = is_https_request(request)
+    samesite = "None" if https_req else "Lax"
+    response.set_cookie(
+        ACCESS_COOKIE_NAME,
+        access_token,
+        max_age=ACCESS_TOKEN_TTL_SECONDS,
+        path="/",
+        secure=https_req,
+        httponly=True,
+        samesite=samesite,
+    )
+    response.set_cookie(
+        REFRESH_COOKIE_NAME,
+        refresh_token,
+        max_age=REFRESH_TOKEN_TTL_SECONDS,
+        path="/",
+        secure=https_req,
+        httponly=True,
+        samesite=samesite,
+    )
+
+
+def clear_auth_cookies(request, response) -> None:
+    https_req = is_https_request(request)
+    samesite = "None" if https_req else "Lax"
+    response.delete_cookie(ACCESS_COOKIE_NAME, path="/", samesite=samesite)
+    response.delete_cookie(REFRESH_COOKIE_NAME, path="/", samesite=samesite)
+
+
+def verify_cookie_csrf(request) -> bool:
+    if str(request.META.get("HTTP_X_REQUESTED_WITH", "")).strip():
+        return True
+
+    expected_host = (
+        str(request.META.get("HTTP_X_FORWARDED_HOST") or request.META.get("HTTP_HOST") or "")
+        .split(",")[0]
+        .strip()
+        .lower()
+    )
+    origin_or_referer = str(
+        request.META.get("HTTP_ORIGIN") or request.META.get("HTTP_REFERER") or ""
+    ).strip()
+    if not origin_or_referer or not expected_host:
+        return False
+
+    try:
+        parsed = urlparse(origin_or_referer)
+        return parsed.netloc.lower() == expected_host
+    except Exception:
+        return False
 
 
 def get_auth_status_payload() -> dict[str, bool]:
@@ -316,18 +400,36 @@ class BearerTokenAuthentication(authentication.BaseAuthentication):
 
     def authenticate(self, request):
         header = authentication.get_authorization_header(request).decode("utf-8", errors="ignore")
-        if not header:
-            return None
-        parts = header.split()
-        if len(parts) != 2 or parts[0].lower() != self.keyword.lower():
+        token = None
+        used_cookie = False
+
+        if header:
+            parts = header.split()
+            if len(parts) == 2 and parts[0].lower() == self.keyword.lower():
+                token = parts[1]
+
+        if not token:
+            cookie_token = request.COOKIES.get(ACCESS_COOKIE_NAME)
+            if cookie_token:
+                token = cookie_token
+                used_cookie = True
+
+        if not token:
             return None
 
-        user = verify_auth_token(parts[1])
+        if (
+            used_cookie
+            and request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and not verify_cookie_csrf(request)
+        ):
+            raise exceptions.PermissionDenied("درخواست نامعتبر است.")
+
+        user = verify_auth_token(token, expected_use="access")
         if not user:
             raise exceptions.AuthenticationFailed(
                 "نشست کاربری شما منقضی یا نامعتبر است. لطفاً دوباره وارد شوید."
             )
-        return (user, parts[1])
+        return (user, token)
 
     def authenticate_header(self, request):
         return self.keyword

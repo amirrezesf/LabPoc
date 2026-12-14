@@ -26,7 +26,9 @@ import {
 } from './types/lab';
 import {
   apiFetch,
+  restoreAuthSession,
   setApiAuthToken,
+  setSessionRefreshHandler,
   setUnauthorizedHandler,
 } from './utils/apiClient';
 
@@ -45,6 +47,7 @@ export default function App() {
     needsOperatorBootstrap: false,
   });
   const [loadingAuthStatus, setLoadingAuthStatus] = useState(true);
+  const [restoringSession, setRestoringSession] = useState(true);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
 
@@ -61,7 +64,9 @@ export default function App() {
 
   const loadAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/status/');
+      const res = await fetch('/api/auth/status/', {
+        credentials: 'include',
+      });
       if (res.ok) {
         const data = (await res.json()) as AuthStatusResponse;
         setAuthStatus(data);
@@ -72,7 +77,28 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void loadAuthStatus();
+    let active = true;
+    const initAuth = async () => {
+      try {
+        const [, session] = await Promise.all([
+          loadAuthStatus(),
+          restoreAuthSession(),
+        ]);
+        if (active && session) {
+          setApiAuthToken(session.token);
+          setAuthToken(session.token);
+          setCurrentUser(session.user);
+        }
+      } finally {
+        if (active) {
+          setRestoringSession(false);
+        }
+      }
+    };
+    void initAuth();
+    return () => {
+      active = false;
+    };
   }, [loadAuthStatus]);
 
   const clearSession = useCallback((showMessage = false) => {
@@ -91,7 +117,14 @@ export default function App() {
     setUnauthorizedHandler(() => {
       clearSession(true);
     });
-    return () => setUnauthorizedHandler(null);
+    setSessionRefreshHandler((session) => {
+      setAuthToken(session.token);
+      setCurrentUser(session.user);
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+      setSessionRefreshHandler(null);
+    };
   }, [clearSession]);
 
   const handleAuthenticated = useCallback(
@@ -365,7 +398,7 @@ export default function App() {
       <div className="mac-window-shell mx-auto flex h-full max-w-[1360px] flex-col overflow-hidden rounded-[26px] lg:flex-row print:h-auto print:overflow-visible">
         {!currentUser ? (
           <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-[26px]">
-            {loadingAuthStatus ? (
+            {loadingAuthStatus || restoringSession ? (
               <div className="flex flex-1 items-center justify-center p-8 text-sm font-medium text-slate-600">
                 در حال آماده‌سازی سامانه...
               </div>

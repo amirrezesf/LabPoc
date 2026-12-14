@@ -28,19 +28,27 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from .auth_utils import (
+    ACCESS_TOKEN_TTL_SECONDS,
     BILLING_PLANS,
+    REFRESH_COOKIE_NAME,
+    REFRESH_TOKEN_TTL_SECONDS,
     BearerTokenAuthentication,
     IsClinicOperator,
     apply_plan_purchase,
+    clear_auth_cookies,
     consume_analysis_entitlement,
     create_auth_token,
+    create_refresh_token,
     ensure_user_profile,
     get_auth_status_payload,
     get_env_operator_passcode,
     get_user_role,
     serialize_payment,
+    set_auth_cookies,
     timing_safe_string_match,
     to_public_user,
+    verify_cookie_csrf,
+    verify_refresh_token,
 )
 from .models import (
     DEFAULT_GENERAL_LAB_PROMPT,
@@ -148,10 +156,18 @@ def auth_bootstrap_operator(request):
         )
 
     token = create_auth_token(user)
-    return Response(
-        {"token": token, "user": to_public_user(user)},
+    refresh_token = create_refresh_token(user)
+    resp = Response(
+        {
+            "token": token,
+            "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+            "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+            "user": to_public_user(user),
+        },
         status=status.HTTP_201_CREATED,
     )
+    set_auth_cookies(request, resp, token, refresh_token)
+    return resp
 
 
 @api_view(["POST"])
@@ -198,10 +214,18 @@ def auth_register(request):
         )
 
     token = create_auth_token(user)
-    return Response(
-        {"token": token, "user": to_public_user(user)},
+    refresh_token = create_refresh_token(user)
+    resp = Response(
+        {
+            "token": token,
+            "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+            "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+            "user": to_public_user(user),
+        },
         status=status.HTTP_201_CREATED,
     )
+    set_auth_cookies(request, resp, token, refresh_token)
+    return resp
 
 
 @api_view(["POST"])
@@ -249,7 +273,17 @@ def auth_login(request):
                         status=status.HTTP_401_UNAUTHORIZED,
                     )
                 token = create_auth_token(existing)
-                return Response({"token": token, "user": to_public_user(existing)})
+                refresh_token = create_refresh_token(existing)
+                resp = Response(
+                    {
+                        "token": token,
+                        "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+                        "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+                        "user": to_public_user(existing),
+                    }
+                )
+                set_auth_cookies(request, resp, token, refresh_token)
+                return resp
 
             if not matches_env:
                 return Response(
@@ -257,7 +291,17 @@ def auth_login(request):
                     status=status.HTTP_401_UNAUTHORIZED,
                 )
             token = create_auth_token(existing)
-            return Response({"token": token, "user": to_public_user(existing)})
+            refresh_token = create_refresh_token(existing)
+            resp = Response(
+                {
+                    "token": token,
+                    "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+                    "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+                    "user": to_public_user(existing),
+                }
+            )
+            set_auth_cookies(request, resp, token, refresh_token)
+            return resp
 
         if not matches_env:
             return Response(
@@ -279,7 +323,17 @@ def auth_login(request):
                 is_primary_operator=True,
             )
         token = create_auth_token(created)
-        return Response({"token": token, "user": to_public_user(created)})
+        refresh_token = create_refresh_token(created)
+        resp = Response(
+            {
+                "token": token,
+                "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+                "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+                "user": to_public_user(created),
+            }
+        )
+        set_auth_cookies(request, resp, token, refresh_token)
+        return resp
 
     if not existing:
         return Response(
@@ -302,21 +356,97 @@ def auth_login(request):
         )
 
     token = create_auth_token(existing)
-    return Response({"token": token, "user": to_public_user(existing)})
+    refresh_token = create_refresh_token(existing)
+    resp = Response(
+        {
+            "token": token,
+            "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+            "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+            "user": to_public_user(existing),
+        }
+    )
+    set_auth_cookies(request, resp, token, refresh_token)
+    return resp
+
+
+@api_view(["POST"])
+@authentication_classes([])
+@permission_classes([permissions.AllowAny])
+def auth_refresh(request):
+    auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+    if not auth_header.lower().startswith("bearer ") and not verify_cookie_csrf(request):
+        return Response(
+            {"error": "درخواست نامعتبر است.", "code": "CSRF_FAILED"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    raw_refresh = request.COOKIES.get(REFRESH_COOKIE_NAME) or str(
+        request.data.get("refreshToken") or ""
+    )
+    if not raw_refresh:
+        resp = Response(
+            {
+                "error": "نشست کاربری شما منقضی شده است. لطفاً دوباره وارد شوید.",
+                "code": "REFRESH_REQUIRED",
+            },
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+        clear_auth_cookies(request, resp)
+        return resp
+
+    user = verify_refresh_token(raw_refresh)
+    if not user:
+        resp = Response(
+            {
+                "error": "نشست کاربری شما منقضی شده است. لطفاً دوباره وارد شوید.",
+                "code": "INVALID_REFRESH_TOKEN",
+            },
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+        clear_auth_cookies(request, resp)
+        return resp
+
+    access_token = create_auth_token(user)
+    rotated_refresh = create_refresh_token(user)
+    resp = Response(
+        {
+            "token": access_token,
+            "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+            "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+            "user": to_public_user(user),
+        }
+    )
+    set_auth_cookies(request, resp, access_token, rotated_refresh)
+    return resp
 
 
 @api_view(["GET"])
 @authentication_classes([BearerTokenAuthentication])
 @permission_classes([permissions.IsAuthenticated])
 def auth_me(request):
-    return Response({"user": to_public_user(request.user)})
+    return Response(
+        {
+            "token": create_auth_token(request.user),
+            "accessExpiresIn": ACCESS_TOKEN_TTL_SECONDS,
+            "refreshExpiresIn": REFRESH_TOKEN_TTL_SECONDS,
+            "user": to_public_user(request.user),
+        }
+    )
 
 
 @api_view(["POST"])
-@authentication_classes([BearerTokenAuthentication])
-@permission_classes([permissions.IsAuthenticated])
+@authentication_classes([])
+@permission_classes([permissions.AllowAny])
 def auth_logout(request):
-    return Response(status=status.HTTP_204_NO_CONTENT)
+    auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+    if not auth_header.lower().startswith("bearer ") and request.COOKIES and not verify_cookie_csrf(request):
+        return Response(
+            {"error": "درخواست نامعتبر است.", "code": "CSRF_FAILED"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    resp = Response(status=status.HTTP_204_NO_CONTENT)
+    clear_auth_cookies(request, resp)
+    return resp
 
 
 # =============================================================================

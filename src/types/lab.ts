@@ -171,6 +171,8 @@ export interface AuthStatusResponse {
 
 export interface AuthSessionResponse {
   token: string;
+  accessExpiresIn?: number;
+  refreshExpiresIn?: number;
   user: UserPublic;
 }
 

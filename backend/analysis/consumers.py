@@ -1,15 +1,30 @@
 import asyncio
 import json
+from http.cookies import SimpleCookie
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 from django.contrib.auth import get_user_model
 
-from .auth_utils import get_user_role, verify_auth_token
+from .auth_utils import ACCESS_COOKIE_NAME, get_user_role, verify_auth_token
 from .models import AnalysisJob, UserProfile
 from .serializers import AnalysisJobDetailSerializer, AnalysisJobListSerializer
 
 User = get_user_model()
+
+
+def _extract_cookie_access_token(scope) -> str:
+    for header_name, header_val in scope.get("headers") or []:
+        if header_name == b"cookie":
+            jar = SimpleCookie()
+            try:
+                jar.load(header_val.decode("latin1"))
+            except Exception:
+                return ""
+            morsel = jar.get(ACCESS_COOKIE_NAME)
+            if morsel:
+                return morsel.value
+    return ""
 
 
 class JobProgressConsumer(AsyncWebsocketConsumer):
@@ -43,11 +58,17 @@ class JobProgressConsumer(AsyncWebsocketConsumer):
             await self.close(code=4001)
             return
 
-        if payload.get("type") != "auth" or not isinstance(payload.get("token"), str):
+        raw_token = payload.get("token")
+        token = (
+            raw_token
+            if isinstance(raw_token, str) and raw_token and raw_token != "cookie"
+            else _extract_cookie_access_token(self.scope)
+        )
+        if payload.get("type") != "auth" or not token:
             await self.close(code=4001)
             return
 
-        auth_res = await self.authenticate_for_job(payload["token"], self.job_id)
+        auth_res = await self.authenticate_for_job(token, self.job_id)
         status_code = auth_res["status"]
         if status_code == "invalid":
             await self.close(code=4001)
@@ -125,11 +146,17 @@ class QueueConsumer(AsyncWebsocketConsumer):
             await self.close(code=4001)
             return
 
-        if payload.get("type") != "auth" or not isinstance(payload.get("token"), str):
+        raw_token = payload.get("token")
+        token = (
+            raw_token
+            if isinstance(raw_token, str) and raw_token and raw_token != "cookie"
+            else _extract_cookie_access_token(self.scope)
+        )
+        if payload.get("type") != "auth" or not token:
             await self.close(code=4001)
             return
 
-        auth_res = await self.authenticate_for_queue(payload["token"])
+        auth_res = await self.authenticate_for_queue(token)
         if not auth_res["ok"]:
             await self.close(code=4001)
             return
