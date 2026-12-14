@@ -1,5 +1,5 @@
-import 'dotenv/config';
 import crypto from 'crypto';
+import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -64,15 +64,73 @@ import {
   type UserRole,
 } from './src/types/lab.ts';
 
-const CLI_PORT = process.argv[2] ? Number(process.argv[2]) : NaN;
-const PORT = Number.isFinite(CLI_PORT) ? CLI_PORT : (Number(process.env.PORT) || 3000);
+const PORT = Number(process.env.PORT) || 3000;
 const RESOLVED_UPLOADS_DIR = path.resolve(UPLOADS_DIR);
-const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '')
-  .trim()
-  .replace(/\/+$/, '');
-const DJANGO_WS_URL = (process.env.DJANGO_WS_URL || '')
-  .trim()
-  .replace(/\/+$/, '');
+
+const ENV_FILES_LOW_TO_HIGH = [
+  '.env',
+  ...(process.env.NODE_ENV !== 'production' ? ['.env.development'] : []),
+  '.env.local',
+  ...(process.env.NODE_ENV !== 'production' ? ['.env.development.local'] : []),
+];
+
+const parsedEnvCache = new Map<
+  string,
+  { mtimeMs: number; values: Record<string, string> }
+>();
+
+function readParsedEnvFile(filePath: string): Record<string, string> | null {
+  try {
+    const stat = fs.statSync(filePath);
+    const cached = parsedEnvCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.values;
+    }
+    const values = dotenv.parse(fs.readFileSync(filePath, 'utf-8'));
+    parsedEnvCache.set(filePath, { mtimeMs: stat.mtimeMs, values });
+    return values;
+  } catch {
+    parsedEnvCache.delete(filePath);
+    return null;
+  }
+}
+
+function loadInitialEnvFiles(): void {
+  const cwd = process.cwd();
+  const initialShellKeys = new Set(Object.keys(process.env));
+  for (const name of ENV_FILES_LOW_TO_HIGH) {
+    const parsed = readParsedEnvFile(path.resolve(cwd, name));
+    if (!parsed) continue;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!initialShellKeys.has(k)) {
+        process.env[k] = v;
+      }
+    }
+  }
+}
+
+loadInitialEnvFiles();
+
+function readLiveEnvVar(key: string): string {
+  const cwd = process.cwd();
+  let fromFile: string | undefined;
+  for (const name of ENV_FILES_LOW_TO_HIGH) {
+    const parsed = readParsedEnvFile(path.resolve(cwd, name));
+    if (parsed && Object.prototype.hasOwnProperty.call(parsed, key)) {
+      fromFile = parsed[key];
+    }
+  }
+  const raw = fromFile !== undefined ? fromFile : process.env[key] || '';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+function getDjangoBackendUrl(): string {
+  return readLiveEnvVar('DJANGO_BACKEND_URL');
+}
+
+function getDjangoWsUrl(): string {
+  return readLiveEnvVar('DJANGO_WS_URL');
+}
 
 interface AuthenticatedRequest extends express.Request {
   authUser?: StoredUserRecord;
@@ -83,8 +141,8 @@ interface AuthedSocketEntry {
   userId: string;
 }
 
-function resolveUpstreamWsBase(): string {
-  const base = DJANGO_WS_URL || DJANGO_BACKEND_URL;
+function resolveUpstreamWsBase(backendUrl: string): string {
+  const base = getDjangoWsUrl() || backendUrl;
   if (base.startsWith('https://')) {
     return `wss://${base.slice('https://'.length)}`;
   }
@@ -94,11 +152,25 @@ function resolveUpstreamWsBase(): string {
   return base;
 }
 
-function createDjangoHttpProxy(targetBase: string): express.RequestHandler {
-  const targetUrl = new URL(targetBase);
-  const transport = targetUrl.protocol === 'https:' ? https : http;
+function createDynamicDjangoHttpProxy(): express.RequestHandler {
+  return (req, res, next) => {
+    const targetBase = getDjangoBackendUrl();
+    if (!targetBase) {
+      next();
+      return;
+    }
 
-  return (req, res) => {
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(targetBase);
+    } catch {
+      res.status(500).json({
+        error: `مقدار DJANGO_BACKEND_URL نامعتبر است: ${targetBase}`,
+      });
+      return;
+    }
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
     const upstreamPath = req.originalUrl || req.url;
     const headers: http.OutgoingHttpHeaders = { ...req.headers };
     headers.host = targetUrl.host;
@@ -129,10 +201,14 @@ function createDjangoHttpProxy(targetBase: string): express.RequestHandler {
     );
 
     proxyReq.on('error', (err) => {
-      console.error('[LabPoc:DjangoProxy] HTTP error ->', err.message);
+      console.error(
+        `[LabPoc:DjangoProxy] HTTP error (${targetBase}${upstreamPath}) ->`,
+        err.message
+      );
       if (!res.headersSent) {
         res.status(502).json({
           error: 'امکان ارتباط با سرور Django وجود ندارد.',
+          target: targetBase,
           detail: err.message,
         });
       }
@@ -236,9 +312,7 @@ function requireOperator(
 
 async function startServer() {
   const app = express();
-  if (DJANGO_BACKEND_URL) {
-    app.use('/api', createDjangoHttpProxy(DJANGO_BACKEND_URL));
-  }
+  app.use('/api', createDynamicDjangoHttpProxy());
   app.use(express.json({ limit: '2mb' }));
 
   const server = http.createServer(app);
@@ -384,8 +458,9 @@ async function startServer() {
         return;
       }
 
-      if (DJANGO_BACKEND_URL) {
-        const upstreamUrl = `${resolveUpstreamWsBase()}${url.pathname}${url.search}`;
+      const djangoBackendUrl = getDjangoBackendUrl();
+      if (djangoBackendUrl) {
+        const upstreamUrl = `${resolveUpstreamWsBase(djangoBackendUrl)}${url.pathname}${url.search}`;
         wss.handleUpgrade(req, socket, head, (clientWs) => {
           const upstreamWs = new WebSocket(upstreamUrl);
           const pendingMessages: Array<{ data: Buffer | string; isBinary: boolean }> = [];
@@ -1186,12 +1261,13 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '127.0.0.1', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     const active = getLlmSettings();
     console.log(`LabPoc server listening on http://0.0.0.0:${PORT}`);
+    const activeDjangoUrl = getDjangoBackendUrl();
     console.info('[LabPoc:Startup] Config ->', {
       nodeEnv: process.env.NODE_ENV || 'development',
-      mode: DJANGO_BACKEND_URL ? `django-proxy (${DJANGO_BACKEND_URL})` : 'express-standalone',
+      mode: activeDjangoUrl ? `django-proxy (${activeDjangoUrl})` : 'express-standalone',
       ocrEngine: active.ocrEngine,
       localOcrUrl: active.localOcrUrl,
       provider: active.provider,
