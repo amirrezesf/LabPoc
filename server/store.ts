@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { LAB_CATEGORIES, type AnalysisJob, type TestCategory } from '../src/types/lab.ts';
+import type { StoredUserRecord } from './authStore.ts';
 import { createMockLabJobs, createTrisomyMockJobs } from './seedData.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -129,6 +130,53 @@ export function listJobs(page = 1, pageSize = 20): {
     page_size: safeSize,
     results: all.slice(start, start + safeSize),
   };
+}
+
+export function userCanAccessJob(
+  user: StoredUserRecord,
+  job: AnalysisJob
+): boolean {
+  if (user.role === 'operator') return true;
+  return Boolean(job.owner_id && job.owner_id === user.id);
+}
+
+export function listJobsForUser(
+  user: StoredUserRecord,
+  page = 1,
+  pageSize = 20
+): {
+  count: number;
+  page: number;
+  page_size: number;
+  results: AnalysisJob[];
+} {
+  const visible = [...getJobsArray()]
+    .filter((job) => userCanAccessJob(user, job))
+    .sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  const safePage = Math.max(1, page);
+  const safeSize = Math.max(1, Math.min(100, pageSize));
+  const start = (safePage - 1) * safeSize;
+  return {
+    count: visible.length,
+    page: safePage,
+    page_size: safeSize,
+    results: visible.slice(start, start + safeSize),
+  };
+}
+
+export function userCanAccessUpload(
+  user: StoredUserRecord,
+  safeFilename: string
+): boolean {
+  if (user.role === 'operator') return true;
+  return getJobsArray().some(
+    (job) =>
+      userCanAccessJob(user, job) &&
+      job.pages.some((p) => p.filename === safeFilename)
+  );
 }
 
 export function getJob(id: string): AnalysisJob | undefined {

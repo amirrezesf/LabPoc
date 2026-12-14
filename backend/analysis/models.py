@@ -3,6 +3,81 @@ from django.conf import settings
 from django.db import models
 
 
+class UserProfile(models.Model):
+    class Role(models.TextChoices):
+        OPERATOR = "operator", "اپراتور / منشی کلینیک"
+        PATIENT = "patient", "بیمار"
+
+    class PlanId(models.TextChoices):
+        NONE = "none", "بدون طرح"
+        PAY_PER_TEST = "pay_per_test", "تحلیل تک‌آزمایش"
+        PACK_5 = "pack_5", "بسته ۵ آزمایش"
+        MONTHLY_UNLIMITED = "monthly_unlimited", "اشتراک ماهانه نامحدود"
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="profile",
+    )
+    role = models.CharField(
+        max_length=20,
+        choices=Role.choices,
+        default=Role.PATIENT,
+        db_index=True,
+    )
+    full_name = models.CharField(max_length=255, blank=True, default="")
+    phone = models.CharField(max_length=32, blank=True, default="")
+    is_primary_operator = models.BooleanField(default=False)
+    active_plan = models.CharField(
+        max_length=32,
+        choices=PlanId.choices,
+        default=PlanId.NONE,
+    )
+    analysis_credits = models.PositiveIntegerField(default=0)
+    unlimited_until = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "پروفایل کاربر"
+        verbose_name_plural = "پروفایل‌های کاربران"
+
+    def __str__(self) -> str:
+        return f"{self.full_name or self.user.username} ({self.role})"
+
+
+class PaymentRecord(models.Model):
+    class PaymentMethod(models.TextChoices):
+        ONLINE_GATEWAY = "online_gateway", "پرداخت آنلاین"
+        CLINIC_COUNTER = "clinic_counter", "ثبت در پذیرش کلینیک"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="payments",
+    )
+    plan_id = models.CharField(max_length=32)
+    plan_title_fa = models.CharField(max_length=255)
+    amount_toman = models.PositiveIntegerField(default=0)
+    credits_granted = models.PositiveIntegerField(default=0)
+    payment_method = models.CharField(
+        max_length=32,
+        choices=PaymentMethod.choices,
+        default=PaymentMethod.ONLINE_GATEWAY,
+    )
+    reference_code = models.CharField(max_length=64, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "تراکنش پرداخت"
+        verbose_name_plural = "تراکنش‌های پرداخت"
+
+    def __str__(self) -> str:
+        return f"{self.reference_code} - {self.plan_title_fa}"
+
+
 class AnalysisJob(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending", "در انتظار"
@@ -37,6 +112,10 @@ class AnalysisJob(models.Model):
         default=Category.FULL_CHECKUP,
         db_index=True,
     )
+    category_auto = models.BooleanField(default=False)
+    trisomy_type = models.CharField(max_length=128, blank=True, default="")
+    billing_mode = models.CharField(max_length=32, blank=True, default="")
+    payment_amount_toman = models.PositiveIntegerField(default=0)
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -50,6 +129,7 @@ class AnalysisJob(models.Model):
     pages_meta = models.JSONField(default=list)
     patient_context = models.TextField(blank=True, default="")
     ocr_text = models.TextField(blank=True, default="")
+    ocr_engine_label = models.CharField(max_length=64, blank=True, default="")
     page_count = models.PositiveSmallIntegerField(default=0)
     ai_result = models.JSONField(null=True, blank=True)
     dart_health_score = models.FloatField(null=True, blank=True)
@@ -228,22 +308,43 @@ class LlmPromptConfig(models.Model):
     )
     azure_doc_endpoint = models.URLField(blank=True, default="")
     azure_doc_model_id = models.CharField(max_length=64, default="prebuilt-layout")
+    azure_doc_api_version = models.CharField(max_length=32, default="2024-11-30")
+    azure_doc_output_format = models.CharField(max_length=16, default="markdown")
+    azure_doc_locale = models.CharField(max_length=32, blank=True, default="")
+    azure_doc_key_env_var = models.CharField(
+        max_length=64, default="AZURE_DOCUMENT_INTELLIGENCE_KEY"
+    )
+    google_vision_endpoint = models.URLField(
+        blank=True, default="https://vision.googleapis.com/v1/images:annotate"
+    )
     google_vision_feature = models.CharField(
         max_length=64, default="DOCUMENT_TEXT_DETECTION"
     )
     google_vision_language_hints = models.CharField(max_length=64, default="fa, en")
+    google_vision_reconstruct_lines = models.BooleanField(default=True)
+    google_vision_key_env_var = models.CharField(
+        max_length=64, default="GOOGLE_CLOUD_VISION_API_KEY"
+    )
     local_ocr_engine = models.CharField(max_length=32, default="paddleocr")
     local_ocr_url = models.URLField(blank=True, default="http://ocr-service:8866/ocr")
     local_ocr_languages = models.CharField(max_length=64, default="fa,en")
+    local_ocr_use_table_structure = models.BooleanField(default=True)
+    local_ocr_reconstruct_lines = models.BooleanField(default=True)
+    local_ocr_use_gpu = models.BooleanField(default=False)
+    local_ocr_key_env_var = models.CharField(max_length=64, default="LOCAL_OCR_API_KEY")
     provider = models.CharField(
         max_length=32,
         choices=Provider.choices,
         default=Provider.OPENAI_COMPATIBLE,
     )
     base_url = models.URLField(blank=True, default="")
+    ocr_model = models.CharField(max_length=128, default="nmotron-opencode")
     model_name = models.CharField(max_length=128, default="nmotron-opencode")
+    api_key_env_var = models.CharField(max_length=64, default="LLM_API_KEY")
     temperature = models.FloatField(default=0.2)
     timeout_seconds = models.PositiveSmallIntegerField(default=90)
+    skip_blurry_pages = models.BooleanField(default=True)
+    min_ocr_quality = models.PositiveSmallIntegerField(default=30)
     general_prompt = models.TextField(default=DEFAULT_GENERAL_LAB_PROMPT)
     trisomy_prompt = models.TextField(default=DEFAULT_TRISOMY_PROMPT)
     updated_at = models.DateTimeField(auto_now=True)
@@ -254,4 +355,3 @@ class LlmPromptConfig(models.Model):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.ocr_engine} | {self.provider}: {self.model_name})"
-

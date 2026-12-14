@@ -3,6 +3,7 @@ import type { AnalysisJob, QueueWsEvent } from '../types/lab';
 
 export function useQueueSocket(
   active: boolean,
+  authToken: string | null,
   onSnapshot: (jobs: AnalysisJob[]) => void,
   onJobEvent: (job: AnalysisJob) => void
 ) {
@@ -12,7 +13,7 @@ export function useQueueSocket(
   jobEventRef.current = onJobEvent;
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !authToken) return;
 
     let closedByEffect = false;
     let ws: WebSocket | null = null;
@@ -23,6 +24,10 @@ export function useQueueSocket(
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws/queue/`;
       ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        ws?.send(JSON.stringify({ type: 'auth', token: authToken }));
+      };
 
       ws.onmessage = (msg) => {
         try {
@@ -37,8 +42,8 @@ export function useQueueSocket(
         }
       };
 
-      ws.onclose = () => {
-        if (!closedByEffect) {
+      ws.onclose = (ev) => {
+        if (!closedByEffect && ev.code !== 4001 && ev.code !== 4003) {
           reconnectTimer = window.setTimeout(connect, 1800);
         }
       };
@@ -55,5 +60,5 @@ export function useQueueSocket(
         ws.close();
       }
     };
-  }, [active]);
+  }, [active, authToken]);
 }

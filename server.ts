@@ -3,10 +3,29 @@ import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
+import https from 'https';
 import multer from 'multer';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  BILLING_PLANS,
+  bootstrapOperator,
+  consumeAnalysisEntitlement,
+  createAuthToken,
+  createUserByOperator,
+  getAuthStatus,
+  getUserById,
+  grantPatientCreditsByOperator,
+  listPaymentsForUser,
+  listUsersForOperator,
+  loginUser,
+  purchasePlanForPatient,
+  registerPatient,
+  toPublicUser,
+  verifyAuthToken,
+  type StoredUserRecord,
+} from './server/authStore.ts';
 import { testOcrConnection } from './server/ocrProviders.ts';
 import {
   runAiAnalysisPipeline,
@@ -26,22 +45,101 @@ import {
   createJobRecord,
   deleteJobRecord,
   getJob,
-  listJobs,
+  listJobsForUser,
   updateJobRecord,
   UPLOADS_DIR,
+  userCanAccessJob,
+  userCanAccessUpload,
 } from './server/store.ts';
 import {
   LAB_CATEGORIES,
   TRISOMY_TEST_TYPES,
   type AnalysisJob,
+  type JobBillingMode,
   type JobWsEvent,
   type LlmSettings,
   type PageArtifact,
   type TestCategory,
   type TrisomyTestType,
+  type UserRole,
 } from './src/types/lab.ts';
 
-const PORT = 4404;
+const PORT = Number(process.env.PORT) || 3000;
+const RESOLVED_UPLOADS_DIR = path.resolve(UPLOADS_DIR);
+const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+const DJANGO_WS_URL = (process.env.DJANGO_WS_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: StoredUserRecord;
+}
+
+interface AuthedSocketEntry {
+  ws: WebSocket;
+  userId: string;
+}
+
+function resolveUpstreamWsBase(): string {
+  const base = DJANGO_WS_URL || DJANGO_BACKEND_URL;
+  if (base.startsWith('https://')) {
+    return `wss://${base.slice('https://'.length)}`;
+  }
+  if (base.startsWith('http://')) {
+    return `ws://${base.slice('http://'.length)}`;
+  }
+  return base;
+}
+
+function createDjangoHttpProxy(targetBase: string): express.RequestHandler {
+  const targetUrl = new URL(targetBase);
+  const transport = targetUrl.protocol === 'https:' ? https : http;
+
+  return (req, res) => {
+    const upstreamPath = req.originalUrl || req.url;
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    headers.host = targetUrl.host;
+    if (req.socket.remoteAddress) {
+      headers['x-forwarded-for'] = req.headers['x-forwarded-for']
+        ? `${req.headers['x-forwarded-for']}, ${req.socket.remoteAddress}`
+        : req.socket.remoteAddress;
+    }
+
+    const proxyReq = transport.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+        method: req.method,
+        path: upstreamPath,
+        headers,
+      },
+      (proxyRes) => {
+        res.status(proxyRes.statusCode || 502);
+        for (const [key, value] of Object.entries(proxyRes.headers)) {
+          if (value !== undefined) {
+            res.setHeader(key, value);
+          }
+        }
+        proxyRes.pipe(res);
+      }
+    );
+
+    proxyReq.on('error', (err) => {
+      console.error('[LabPoc:DjangoProxy] HTTP error ->', err.message);
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: 'امکان ارتباط با سرور Django وجود ندارد.',
+          detail: err.message,
+        });
+      }
+    });
+
+    req.pipe(proxyReq);
+  };
+}
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -68,25 +166,97 @@ const upload = multer({
   },
 });
 
+function cleanupUploadedFiles(files: Express.Multer.File[]) {
+  for (const file of files) {
+    const target = path.resolve(UPLOADS_DIR, path.basename(file.filename));
+    if (
+      target.startsWith(`${RESOLVED_UPLOADS_DIR}${path.sep}`) &&
+      fs.existsSync(target)
+    ) {
+      try {
+        fs.unlinkSync(target);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+function requireAuth(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({
+      error: 'برای دسترسی به این بخش باید وارد حساب کاربری خود شوید.',
+      code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  const user = verifyAuthToken(token);
+  if (!user) {
+    res.status(401).json({
+      error: 'نشست کاربری شما منقضی یا نامعتبر است. لطفاً دوباره وارد شوید.',
+      code: 'INVALID_TOKEN',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireOperator(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  if (!req.authUser) {
+    res.status(401).json({ error: 'احراز هویت انجام نشده است.' });
+    return;
+  }
+  if (req.authUser.role !== 'operator') {
+    res.status(403).json({
+      error: 'این بخش فقط برای اپراتور / منشی کلینیک در دسترس است.',
+      code: 'OPERATOR_ONLY',
+    });
+    return;
+  }
+  next();
+}
+
 async function startServer() {
   const app = express();
+  if (DJANGO_BACKEND_URL) {
+    app.use('/api', createDjangoHttpProxy(DJANGO_BACKEND_URL));
+  }
   app.use(express.json({ limit: '2mb' }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
-  const roomClients = new Map<string, Set<WebSocket>>();
-  const queueClients = new Set<WebSocket>();
+  const roomClients = new Map<string, Set<AuthedSocketEntry>>();
+  const queueClients = new Set<AuthedSocketEntry>();
 
   function broadcastQueueSnapshot() {
     if (queueClients.size === 0) return;
-    const payload = JSON.stringify({
-      type: 'queue:snapshot',
-      jobs: listJobs(1, 50).results,
-    });
-    for (const ws of queueClients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
-      }
+    for (const entry of queueClients) {
+      if (entry.ws.readyState !== WebSocket.OPEN) continue;
+      const freshUser = getUserById(entry.userId);
+      if (!freshUser) continue;
+      entry.ws.send(
+        JSON.stringify({
+          type: 'queue:snapshot',
+          jobs: listJobsForUser(freshUser, 1, 50).results,
+        })
+      );
     }
   }
 
@@ -94,54 +264,106 @@ async function startServer() {
     const payload = JSON.stringify(event);
     const clients = roomClients.get(jobId);
     if (clients) {
-      for (const ws of clients) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(payload);
+      for (const entry of clients) {
+        if (entry.ws.readyState !== WebSocket.OPEN) continue;
+        const freshUser = getUserById(entry.userId);
+        if (freshUser && userCanAccessJob(freshUser, event.job)) {
+          entry.ws.send(payload);
         }
       }
     }
-    for (const ws of queueClients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
+    for (const entry of queueClients) {
+      if (entry.ws.readyState !== WebSocket.OPEN) continue;
+      const freshUser = getUserById(entry.userId);
+      if (freshUser && userCanAccessJob(freshUser, event.job)) {
+        entry.ws.send(payload);
       }
     }
   }
 
   wss.on(
     'connection',
-    (ws: WebSocket, _req: http.IncomingMessage, channel: { kind: 'job'; jobId: string } | { kind: 'queue' }) => {
-      if (channel.kind === 'queue') {
-        queueClients.add(ws);
-        ws.send(
-          JSON.stringify({
-            type: 'queue:snapshot',
-            jobs: listJobs(1, 50).results,
-          })
-        );
-        ws.on('close', () => {
-          queueClients.delete(ws);
-        });
-        return;
-      }
+    (
+      ws: WebSocket,
+      _req: http.IncomingMessage,
+      channel: { kind: 'job'; jobId: string } | { kind: 'queue' }
+    ) => {
+      let authenticated = false;
+      let socketEntry: AuthedSocketEntry | null = null;
 
-      const { jobId } = channel;
-      if (!roomClients.has(jobId)) {
-        roomClients.set(jobId, new Set());
-      }
-      roomClients.get(jobId)!.add(ws);
+      const authTimer = setTimeout(() => {
+        if (!authenticated) {
+          ws.close(4001, 'Authentication timeout');
+        }
+      }, 5000);
 
-      const existing = getJob(jobId);
-      if (existing) {
-        const snapshot: JobWsEvent = { type: 'job:snapshot', job: existing };
-        ws.send(JSON.stringify(snapshot));
-      }
+      ws.on('message', (raw) => {
+        if (authenticated) return;
+        try {
+          const parsed = JSON.parse(String(raw)) as {
+            type?: string;
+            token?: string;
+          };
+          if (parsed.type !== 'auth' || typeof parsed.token !== 'string') {
+            ws.close(4001, 'Authentication required');
+            return;
+          }
+          const user = verifyAuthToken(parsed.token);
+          if (!user) {
+            ws.close(4001, 'Invalid token');
+            return;
+          }
+
+          clearTimeout(authTimer);
+
+          if (channel.kind === 'queue') {
+            authenticated = true;
+            socketEntry = { ws, userId: user.id };
+            queueClients.add(socketEntry);
+            ws.send(
+              JSON.stringify({
+                type: 'queue:snapshot',
+                jobs: listJobsForUser(user, 1, 50).results,
+              })
+            );
+            return;
+          }
+
+          const { jobId } = channel;
+          const existing = getJob(jobId);
+          if (existing && !userCanAccessJob(user, existing)) {
+            ws.close(4003, 'Forbidden');
+            return;
+          }
+
+          authenticated = true;
+          socketEntry = { ws, userId: user.id };
+          if (!roomClients.has(jobId)) {
+            roomClients.set(jobId, new Set());
+          }
+          roomClients.get(jobId)!.add(socketEntry);
+
+          if (existing) {
+            const snapshot: JobWsEvent = { type: 'job:snapshot', job: existing };
+            ws.send(JSON.stringify(snapshot));
+          }
+        } catch {
+          ws.close(4001, 'Malformed auth frame');
+        }
+      });
 
       ws.on('close', () => {
-        const set = roomClients.get(jobId);
+        clearTimeout(authTimer);
+        if (!socketEntry) return;
+        if (channel.kind === 'queue') {
+          queueClients.delete(socketEntry);
+          return;
+        }
+        const set = roomClients.get(channel.jobId);
         if (set) {
-          set.delete(ws);
+          set.delete(socketEntry);
           if (set.size === 0) {
-            roomClients.delete(jobId);
+            roomClients.delete(channel.jobId);
           }
         }
       });
@@ -150,16 +372,75 @@ async function startServer() {
 
   server.on('upgrade', (req, socket, head) => {
     try {
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-      if (url.pathname === '/ws/queue' || url.pathname === '/ws/queue/') {
+      const url = new URL(
+        req.url || '/',
+        `http://${req.headers.host || 'localhost'}`
+      );
+      const isQueue = url.pathname === '/ws/queue' || url.pathname === '/ws/queue/';
+      const jobMatch = url.pathname.match(/^\/ws\/job\/([^/]+)\/?$/);
+
+      if (!isQueue && !jobMatch) {
+        return;
+      }
+
+      if (DJANGO_BACKEND_URL) {
+        const upstreamUrl = `${resolveUpstreamWsBase()}${url.pathname}${url.search}`;
+        wss.handleUpgrade(req, socket, head, (clientWs) => {
+          const upstreamWs = new WebSocket(upstreamUrl);
+          const pendingMessages: Array<{ data: Buffer | string; isBinary: boolean }> = [];
+
+          clientWs.on('message', (data, isBinary) => {
+            const payload = Buffer.isBuffer(data) || typeof data === 'string' ? data : Buffer.from(data as ArrayBuffer);
+            if (upstreamWs.readyState === WebSocket.OPEN) {
+              upstreamWs.send(payload, { binary: isBinary });
+            } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+              pendingMessages.push({ data: payload, isBinary });
+            }
+          });
+
+          upstreamWs.on('open', () => {
+            while (pendingMessages.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
+              const msg = pendingMessages.shift()!;
+              upstreamWs.send(msg.data, { binary: msg.isBinary });
+            }
+          });
+
+          upstreamWs.on('message', (data, isBinary) => {
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(data, { binary: isBinary });
+            }
+          });
+
+          upstreamWs.on('close', (code) => {
+            if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+              clientWs.close(code >= 1000 && code <= 4999 ? code : 1000);
+            }
+          });
+
+          upstreamWs.on('error', (err) => {
+            console.error('[LabPoc:DjangoProxy] WS error ->', err.message);
+            if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+              clientWs.close(1011, 'Upstream WebSocket error');
+            }
+          });
+
+          clientWs.on('close', (code) => {
+            if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+              upstreamWs.close(code >= 1000 && code <= 4999 ? code : 1000);
+            }
+          });
+        });
+        return;
+      }
+
+      if (isQueue) {
         wss.handleUpgrade(req, socket, head, (ws) => {
           wss.emit('connection', ws, req, { kind: 'queue' });
         });
         return;
       }
-      const match = url.pathname.match(/^\/ws\/job\/([^/]+)\/?$/);
-      if (match) {
-        const jobId = decodeURIComponent(match[1]);
+      if (jobMatch) {
+        const jobId = decodeURIComponent(jobMatch[1]);
         wss.handleUpgrade(req, socket, head, (ws) => {
           wss.emit('connection', ws, req, { kind: 'job', jobId });
         });
@@ -169,110 +450,355 @@ async function startServer() {
     }
   });
 
-  // Serve uploaded images
-  app.get('/api/uploads/:filename', (req, res) => {
-    const safeName = path.basename(req.params.filename);
-    const fullPath = path.join(UPLOADS_DIR, safeName);
-    if (!fs.existsSync(fullPath)) {
-      res.status(404).json({ error: 'تصویر یافت نشد.' });
-      return;
-    }
-    res.sendFile(fullPath);
+  // =========================================================================
+  // AUTHENTICATION ROUTES
+  // =========================================================================
+
+  app.get('/api/auth/status/', (_req, res) => {
+    res.json(getAuthStatus());
   });
 
-  // GET /api/jobs/ (paginated, newest first)
-  app.get('/api/jobs/', (req, res) => {
+  app.post('/api/auth/bootstrap-operator/', (req, res) => {
+    const result = bootstrapOperator({
+      username: String(req.body?.username || ''),
+      fullName: String(req.body?.fullName || ''),
+      password: String(req.body?.password || ''),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const token = createAuthToken(result.user);
+    res.status(201).json({
+      token,
+      user: toPublicUser(result.user),
+    });
+  });
+
+  app.post('/api/auth/register/', (req, res) => {
+    const result = registerPatient({
+      username: String(req.body?.username || ''),
+      fullName: String(req.body?.fullName || ''),
+      phone: req.body?.phone ? String(req.body.phone) : undefined,
+      password: String(req.body?.password || ''),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const token = createAuthToken(result.user);
+    res.status(201).json({
+      token,
+      user: toPublicUser(result.user),
+    });
+  });
+
+  app.post('/api/auth/login/', (req, res) => {
+    const rawExpectedRole = req.body?.expectedRole;
+    const expectedRole: UserRole | undefined =
+      rawExpectedRole === 'operator' || rawExpectedRole === 'patient'
+        ? rawExpectedRole
+        : undefined;
+
+    const result = loginUser({
+      username: String(req.body?.username || ''),
+      password: String(req.body?.password || ''),
+      expectedRole,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const token = createAuthToken(result.user);
+    res.json({
+      token,
+      user: toPublicUser(result.user),
+    });
+  });
+
+  app.get('/api/auth/me/', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: toPublicUser(req.authUser!) });
+  });
+
+  app.post('/api/auth/logout/', requireAuth, (_req, res) => {
+    res.status(204).send();
+  });
+
+  // =========================================================================
+  // BILLING & PLANS ROUTES (Patients pay; Operators are free/exempt)
+  // =========================================================================
+
+  app.get(
+    '/api/billing/plans/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      res.json({
+        plans: BILLING_PLANS,
+        user: toPublicUser(req.authUser!),
+      });
+    }
+  );
+
+  app.get(
+    '/api/billing/history/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      res.json({
+        payments: listPaymentsForUser(req.authUser!),
+      });
+    }
+  );
+
+  app.post(
+    '/api/billing/checkout/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const result = purchasePlanForPatient({
+        userId: req.authUser!.id,
+        planId: String(req.body?.planId || ''),
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(201).json({
+        user: toPublicUser(result.user),
+        payment: result.payment,
+      });
+    }
+  );
+
+  // =========================================================================
+  // OPERATOR USER MANAGEMENT ROUTES
+  // =========================================================================
+
+  app.get(
+    '/api/users/',
+    requireAuth,
+    requireOperator,
+    (req: AuthenticatedRequest, res) => {
+      res.json({
+        users: listUsersForOperator(),
+        payments: listPaymentsForUser(req.authUser!),
+      });
+    }
+  );
+
+  app.post(
+    '/api/users/',
+    requireAuth,
+    requireOperator,
+    (req: AuthenticatedRequest, res) => {
+      const role: UserRole =
+        req.body?.role === 'operator' ? 'operator' : 'patient';
+      const result = createUserByOperator({
+        username: String(req.body?.username || ''),
+        fullName: String(req.body?.fullName || ''),
+        phone: req.body?.phone ? String(req.body.phone) : undefined,
+        password: String(req.body?.password || ''),
+        role,
+        initialCredits:
+          typeof req.body?.initialCredits === 'number'
+            ? req.body.initialCredits
+            : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(201).json({ user: toPublicUser(result.user) });
+    }
+  );
+
+  app.post(
+    '/api/users/:id/credits/',
+    requireAuth,
+    requireOperator,
+    (req: AuthenticatedRequest, res) => {
+      const result = grantPatientCreditsByOperator({
+        targetUserId: req.params.id,
+        planId: String(req.body?.planId || 'pay_per_test'),
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(201).json({
+        user: toPublicUser(result.user),
+        payment: result.payment,
+      });
+    }
+  );
+
+  // =========================================================================
+  // PROTECTED UPLOADED IMAGES
+  // =========================================================================
+
+  app.get(
+    '/api/uploads/:filename',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const safeName = path.basename(req.params.filename);
+      const fullPath = path.resolve(RESOLVED_UPLOADS_DIR, safeName);
+      if (!fullPath.startsWith(`${RESOLVED_UPLOADS_DIR}${path.sep}`)) {
+        res.status(400).json({ error: 'نام فایل نامعتبر است.' });
+        return;
+      }
+      if (!userCanAccessUpload(req.authUser!, safeName)) {
+        res.status(403).json({ error: 'شما مجوز مشاهده این تصویر را ندارید.' });
+        return;
+      }
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({ error: 'تصویر یافت نشد.' });
+        return;
+      }
+      res.sendFile(fullPath);
+    }
+  );
+
+  // =========================================================================
+  // PROTECTED JOBS PIPELINE ROUTES
+  // =========================================================================
+
+  // GET /api/jobs/ (paginated, role-filtered, newest first)
+  app.get('/api/jobs/', requireAuth, (req: AuthenticatedRequest, res) => {
     const page = Number(req.query.page || 1);
     const pageSize = Number(req.query.page_size || 20);
-    res.json(listJobs(page, pageSize));
+    res.json(listJobsForUser(req.authUser!, page, pageSize));
   });
 
-  // POST /api/jobs/ (create job + upload images)
-  app.post('/api/jobs/', upload.array('images', 20), (req, res) => {
-    const title = String(req.body?.title || '').trim();
-    const rawCategory = String(req.body?.category || 'auto').trim();
-    const isAutoCategory = rawCategory === 'auto' || !rawCategory;
-    const category: TestCategory = (LAB_CATEGORIES as readonly string[]).includes(rawCategory)
-      ? (rawCategory as TestCategory)
-      : 'چک‌آپ کامل';
-    const files = (req.files as Express.Multer.File[]) || [];
+  // POST /api/jobs/ (create job + upload images; enforces patient payment entitlement)
+  app.post(
+    '/api/jobs/',
+    requireAuth,
+    upload.array('images', 20),
+    (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      const title = String(req.body?.title || '').trim();
+      const rawCategory = String(req.body?.category || 'auto').trim();
+      const isAutoCategory = rawCategory === 'auto' || !rawCategory;
+      const category: TestCategory = (
+        LAB_CATEGORIES as readonly string[]
+      ).includes(rawCategory)
+        ? (rawCategory as TestCategory)
+        : 'چک‌آپ کامل';
+      const files = (req.files as Express.Multer.File[]) || [];
 
-    if (!title) {
-      res.status(400).json({ error: 'عنوان آزمایش الزامی است.' });
-      return;
+      if (!title) {
+        cleanupUploadedFiles(files);
+        res.status(400).json({ error: 'عنوان آزمایش الزامی است.' });
+        return;
+      }
+      if (files.length === 0) {
+        res.status(400).json({
+          error: 'حداقل یک تصویر از برگه آزمایش باید بارگذاری شود.',
+        });
+        return;
+      }
+
+      // Enforce payment/plan entitlement for patients; operators are always exempt
+      const entitlement = consumeAnalysisEntitlement(user.id);
+      if (!entitlement.ok) {
+        cleanupUploadedFiles(files);
+        res.status(402).json({
+          error: entitlement.error,
+          code: 'PAYMENT_REQUIRED',
+        });
+        return;
+      }
+
+      let ownerId = user.id;
+      let ownerName = user.fullName;
+      let billingMode: JobBillingMode = entitlement.billingMode;
+      if (user.role === 'operator' && typeof req.body?.owner_id === 'string') {
+        const requestedOwner = getUserById(req.body.owner_id.trim());
+        if (requestedOwner) {
+          ownerId = requestedOwner.id;
+          ownerName = requestedOwner.fullName;
+          billingMode = 'operator_exempt';
+        }
+      }
+
+      const jobId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const pages: PageArtifact[] = files.map((file, index) => ({
+        pageNumber: index + 1,
+        filename: file.filename,
+        mimeType: file.mimetype || 'image/jpeg',
+        url: `/api/uploads/${encodeURIComponent(file.filename)}`,
+        status: 'pending',
+      }));
+
+      const rawTrisomyType = String(req.body?.trisomy_type || '').trim();
+      const trisomyType: TrisomyTestType | undefined =
+        category === 'غربالگری بارداری و تریزومی' &&
+        (TRISOMY_TEST_TYPES as readonly string[]).includes(rawTrisomyType)
+          ? (rawTrisomyType as TrisomyTestType)
+          : undefined;
+      const patientContext = String(req.body?.patient_context || '').trim();
+
+      const newJob: AnalysisJob = {
+        id: jobId,
+        title,
+        category,
+        category_auto: isAutoCategory,
+        ...(trisomyType ? { trisomy_type: trisomyType } : {}),
+        ...(patientContext ? { patient_context: patientContext } : {}),
+        owner_id: ownerId,
+        owner_name: ownerName,
+        billing_mode: billingMode,
+        payment_amount_toman: entitlement.paymentAmountToman,
+        status: 'pending',
+        stage: 'queued',
+        progress: 5,
+        current_page: 1,
+        page_count: pages.length,
+        pages,
+        ocr_text: '',
+        ai_result: null,
+        dart_health_score: null,
+        error_message: null,
+        created_at: now,
+        updated_at: now,
+      };
+
+      createJobRecord(newJob);
+      broadcastQueueSnapshot();
+      console.info('[LabPoc:API] Created job ->', {
+        jobId,
+        title,
+        category,
+        role: user.role,
+        billingMode,
+        pagesCount: pages.length,
+      });
+
+      setImmediate(() => {
+        void runAnalysisPipeline(jobId, broadcastToJob);
+      });
+
+      res.status(201).json({
+        job_id: jobId,
+        job: newJob,
+        user: toPublicUser(entitlement.user),
+      });
     }
-    if (files.length === 0) {
-      res.status(400).json({ error: 'حداقل یک تصویر از برگه آزمایش باید بارگذاری شود.' });
-      return;
-    }
-
-    const jobId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const pages: PageArtifact[] = files.map((file, index) => ({
-      pageNumber: index + 1,
-      filename: file.filename,
-      mimeType: file.mimetype || 'image/jpeg',
-      url: `/api/uploads/${encodeURIComponent(file.filename)}`,
-      status: 'pending',
-    }));
-
-    const rawTrisomyType = String(req.body?.trisomy_type || '').trim();
-    const trisomyType: TrisomyTestType | undefined =
-      category === 'غربالگری بارداری و تریزومی' &&
-      (TRISOMY_TEST_TYPES as readonly string[]).includes(rawTrisomyType)
-        ? (rawTrisomyType as TrisomyTestType)
-        : undefined;
-    const patientContext = String(req.body?.patient_context || '').trim();
-
-    const newJob: AnalysisJob = {
-      id: jobId,
-      title,
-      category,
-      category_auto: isAutoCategory,
-      ...(trisomyType ? { trisomy_type: trisomyType } : {}),
-      ...(patientContext ? { patient_context: patientContext } : {}),
-      status: 'pending',
-      stage: 'queued',
-      progress: 5,
-      current_page: 1,
-      page_count: pages.length,
-      pages,
-      ocr_text: '',
-      ai_result: null,
-      dart_health_score: null,
-      error_message: null,
-      created_at: now,
-      updated_at: now,
-    };
-
-    createJobRecord(newJob);
-    broadcastQueueSnapshot();
-    console.info('[LabPoc:API] Created job ->', {
-      jobId,
-      title,
-      category,
-      pagesCount: pages.length,
-    });
-
-    // Trigger asynchronous background pipeline (OCR -> AI -> Save)
-    setImmediate(() => {
-      void runAnalysisPipeline(jobId, broadcastToJob);
-    });
-
-    res.status(201).json({ job_id: jobId, job: newJob });
-  });
+  );
 
   // GET /api/jobs/:id/
-  app.get('/api/jobs/:id/', (req, res) => {
+  app.get('/api/jobs/:id/', requireAuth, (req: AuthenticatedRequest, res) => {
     const job = getJob(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
       return;
     }
+    if (!userCanAccessJob(req.authUser!, job)) {
+      res.status(403).json({ error: 'شما مجوز مشاهده این آزمایش را ندارید.' });
+      return;
+    }
     res.json(job);
   });
 
-  // Helper to apply user-edited OCR text (per-page or combined)
   function applyOcrEdits(
     jobId: string,
     body: {
@@ -318,265 +844,331 @@ async function startServer() {
     });
   }
 
-  // PATCH /api/jobs/:id/ocr/ (save edited OCR draft without starting LLM yet)
-  app.patch('/api/jobs/:id/ocr/', (req, res) => {
-    const existing = getJob(req.params.id);
-    if (!existing) {
-      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
-      return;
+  // PATCH /api/jobs/:id/ocr/
+  app.patch(
+    '/api/jobs/:id/ocr/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const existing = getJob(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
+      }
+      if (!userCanAccessJob(req.authUser!, existing)) {
+        res.status(403).json({ error: 'شما مجوز ویرایش این آزمایش را ندارید.' });
+        return;
+      }
+      const updated = applyOcrEdits(existing.id, req.body || {});
+      if (!updated) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
+      }
+      broadcastToJob(updated.id, { type: 'job:snapshot', job: updated });
+      res.json({ job: updated });
     }
-    const updated = applyOcrEdits(existing.id, req.body || {});
-    if (!updated) {
-      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
-      return;
-    }
-    broadcastToJob(updated.id, { type: 'job:snapshot', job: updated });
-    res.json({ job: updated });
-  });
+  );
 
-  // POST /api/jobs/:id/confirm-ocr/ (save edited OCR text & start LLM analysis)
-  app.post('/api/jobs/:id/confirm-ocr/', (req, res) => {
-    const existing = getJob(req.params.id);
-    if (!existing) {
-      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
-      return;
-    }
+  // POST /api/jobs/:id/confirm-ocr/
+  app.post(
+    '/api/jobs/:id/confirm-ocr/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const existing = getJob(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
+      }
+      if (!userCanAccessJob(req.authUser!, existing)) {
+        res.status(403).json({ error: 'شما مجوز تایید این آزمایش را ندارید.' });
+        return;
+      }
 
-    const updated = applyOcrEdits(existing.id, req.body || {});
-    if (!updated || !updated.ocr_text.trim()) {
-      res.status(400).json({
-        error: 'متن استخراج‌شده خالی است. لطفاً پیش از شروع تحلیل، متن برگه آزمایش را وارد کنید.',
+      const updated = applyOcrEdits(existing.id, req.body || {});
+      if (!updated || !updated.ocr_text.trim()) {
+        res.status(400).json({
+          error:
+            'متن استخراج‌شده خالی است. لطفاً پیش از شروع تحلیل، متن برگه آزمایش را وارد کنید.',
+        });
+        return;
+      }
+
+      const queuedForAi = updateJobRecord(updated.id, (prev) => ({
+        ...prev,
+        status: 'processing',
+        stage: 'ai_validating',
+        progress: 60,
+        error_message: null,
+        ai_result: null,
+        dart_health_score: null,
+      }))!;
+
+      broadcastToJob(queuedForAi.id, { type: 'job:snapshot', job: queuedForAi });
+      broadcastQueueSnapshot();
+
+      console.info('[LabPoc:API] Confirm OCR -> starting AI phase', {
+        jobId: queuedForAi.id,
+        ocrChars: queuedForAi.ocr_text.length,
       });
-      return;
+
+      setImmediate(() => {
+        void runAiAnalysisPipeline(queuedForAi.id, broadcastToJob);
+      });
+
+      res.json({ status: 'started', job_id: queuedForAi.id, job: queuedForAi });
     }
-
-    const queuedForAi = updateJobRecord(updated.id, (prev) => ({
-      ...prev,
-      status: 'processing',
-      stage: 'ai_validating',
-      progress: 60,
-      error_message: null,
-      ai_result: null,
-      dart_health_score: null,
-    }))!;
-
-    broadcastToJob(queuedForAi.id, { type: 'job:snapshot', job: queuedForAi });
-    broadcastQueueSnapshot();
-
-    console.info('[LabPoc:API] Confirm OCR -> starting AI phase', {
-      jobId: queuedForAi.id,
-      ocrChars: queuedForAi.ocr_text.length,
-    });
-
-    setImmediate(() => {
-      void runAiAnalysisPipeline(queuedForAi.id, broadcastToJob);
-    });
-
-    res.json({ status: 'started', job_id: queuedForAi.id, job: queuedForAi });
-  });
+  );
 
   // POST /api/jobs/:id/retry/
-  app.post('/api/jobs/:id/retry/', (req, res) => {
-    const job = getJob(req.params.id);
-    if (!job) {
-      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
-      return;
-    }
-    const aiOnly = req.body?.mode === 'ai_only' && Boolean(job.ocr_text?.trim());
-    console.info('[LabPoc:API] Retry job ->', { jobId: job.id, aiOnly });
-    setImmediate(() => {
-      if (aiOnly) {
-        void runAiAnalysisPipeline(job.id, broadcastToJob);
-      } else {
-        void runAnalysisPipeline(job.id, broadcastToJob);
+  app.post(
+    '/api/jobs/:id/retry/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const job = getJob(req.params.id);
+      if (!job) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
       }
-    });
-    res.json({ status: 'restarted', job_id: job.id });
-  });
+      if (!userCanAccessJob(req.authUser!, job)) {
+        res.status(403).json({ error: 'شما مجوز اجرای مجدد این آزمایش را ندارید.' });
+        return;
+      }
+      const aiOnly =
+        req.body?.mode === 'ai_only' && Boolean(job.ocr_text?.trim());
+      console.info('[LabPoc:API] Retry job ->', { jobId: job.id, aiOnly });
+      setImmediate(() => {
+        if (aiOnly) {
+          void runAiAnalysisPipeline(job.id, broadcastToJob);
+        } else {
+          void runAnalysisPipeline(job.id, broadcastToJob);
+        }
+      });
+      res.json({ status: 'restarted', job_id: job.id });
+    }
+  );
 
   // DELETE /api/jobs/:id/
-  app.delete('/api/jobs/:id/', (req, res) => {
-    const deleted = deleteJobRecord(req.params.id);
-    if (!deleted) {
-      res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
-      return;
+  app.delete(
+    '/api/jobs/:id/',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const existing = getJob(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
+      }
+      if (!userCanAccessJob(req.authUser!, existing)) {
+        res.status(403).json({ error: 'شما مجوز حذف این آزمایش را ندارید.' });
+        return;
+      }
+      const deleted = deleteJobRecord(req.params.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'آزمایش مورد نظر یافت نشد.' });
+        return;
+      }
+      broadcastQueueSnapshot();
+      res.status(204).send();
     }
-    broadcastQueueSnapshot();
-    res.status(204).send();
-  });
+  );
 
-  // GET /api/settings/ (LLM config + editable admin prompts + safe env status booleans)
-  app.get('/api/settings/', (_req, res) => {
-    const settings = getLlmSettings();
-    res.json({
-      settings,
-      envStatus: getServerEnvStatus(settings),
-      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
-      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
-    });
-  });
+  // =========================================================================
+  // OPERATOR-ONLY SETTINGS ROUTES
+  // =========================================================================
 
-  // PUT /api/settings/
-  app.put('/api/settings/', (req, res) => {
-    try {
-      const updated = updateLlmSettings((req.body || {}) as Partial<LlmSettings>);
+  app.get(
+    '/api/settings/',
+    requireAuth,
+    requireOperator,
+    (_req, res) => {
+      const settings = getLlmSettings();
+      res.json({
+        settings,
+        envStatus: getServerEnvStatus(settings),
+        defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+        defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+      });
+    }
+  );
+
+  app.put(
+    '/api/settings/',
+    requireAuth,
+    requireOperator,
+    (req, res) => {
+      try {
+        const updated = updateLlmSettings((req.body || {}) as Partial<LlmSettings>);
+        res.json({
+          settings: updated,
+          envStatus: getServerEnvStatus(updated),
+          defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+          defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'تنظیمات ارسالی معتبر نیست.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/settings/reset-prompt/',
+    requireAuth,
+    requireOperator,
+    (_req, res) => {
+      const updated = resetGeneralPrompt();
       res.json({
         settings: updated,
         envStatus: getServerEnvStatus(updated),
         defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
         defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
       });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'تنظیمات ارسالی معتبر نیست.',
+    }
+  );
+
+  app.post(
+    '/api/settings/reset-trisomy-prompt/',
+    requireAuth,
+    requireOperator,
+    (_req, res) => {
+      const updated = resetTrisomyPrompt();
+      res.json({
+        settings: updated,
+        envStatus: getServerEnvStatus(updated),
+        defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
+        defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
       });
     }
-  });
+  );
 
-  // POST /api/settings/reset-prompt/
-  app.post('/api/settings/reset-prompt/', (_req, res) => {
-    const updated = resetGeneralPrompt();
-    res.json({
-      settings: updated,
-      envStatus: getServerEnvStatus(updated),
-      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
-      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
-    });
-  });
+  app.post(
+    '/api/settings/test/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const current = getLlmSettings();
+      const override = (req.body || {}) as Partial<LlmSettings>;
+      const provider =
+        override.provider === 'openai' ||
+        override.provider === 'openrouter' ||
+        override.provider === 'openai_compatible'
+          ? override.provider
+          : current.provider;
+      const started = Date.now();
 
-  // POST /api/settings/reset-trisomy-prompt/
-  app.post('/api/settings/reset-trisomy-prompt/', (_req, res) => {
-    const updated = resetTrisomyPrompt();
-    res.json({
-      settings: updated,
-      envStatus: getServerEnvStatus(updated),
-      defaultGeneralPrompt: DEFAULT_GENERAL_PROMPT,
-      defaultTrisomyPrompt: DEFAULT_TRISOMY_PROMPT,
-    });
-  });
+      const baseUrl = (
+        typeof override.llmBaseUrl === 'string'
+          ? override.llmBaseUrl
+          : current.llmBaseUrl
+      )
+        .trim()
+        .replace(/\/+$/, '');
+      const model =
+        (typeof override.llmModel === 'string'
+          ? override.llmModel
+          : current.llmModel
+        ).trim() || 'nmotron-opencode';
+      const envVarName =
+        (typeof override.apiKeyEnvVar === 'string'
+          ? override.apiKeyEnvVar
+          : current.apiKeyEnvVar
+        ).trim() || 'LLM_API_KEY';
 
-  // POST /api/settings/test/ (server-side LLM connection probe)
-  app.post('/api/settings/test/', async (req, res) => {
-    const current = getLlmSettings();
-    const override = (req.body || {}) as Partial<LlmSettings>;
-    const provider =
-      override.provider === 'openai' ||
-      override.provider === 'openrouter' ||
-      override.provider === 'openai_compatible'
-        ? override.provider
-        : current.provider;
-    const started = Date.now();
-
-    const baseUrl = (
-      typeof override.llmBaseUrl === 'string'
-        ? override.llmBaseUrl
-        : current.llmBaseUrl
-    )
-      .trim()
-      .replace(/\/+$/, '');
-    const model =
-      (typeof override.llmModel === 'string'
-        ? override.llmModel
-        : current.llmModel
-      ).trim() || 'nmotron-opencode';
-    const envVarName =
-      (typeof override.apiKeyEnvVar === 'string'
-        ? override.apiKeyEnvVar
-        : current.apiKeyEnvVar
-      ).trim() || 'LLM_API_KEY';
-
-    if (!baseUrl || !/^https?:\/\//.test(baseUrl)) {
-      res.status(400).json({
-        ok: false,
-        provider,
-        model,
-        message: 'آدرس سرور مدل (Base URL) معتبر نیست.',
-      });
-      return;
-    }
-
-    const apiKey =
-      process.env[envVarName] || process.env.LLM_API_KEY || 'not-needed';
-    const modelsEndpoint = buildOpenAiEndpoint(baseUrl, '/models');
-    console.info('[LabPoc:API] Probing LLM ->', {
-      modelsEndpoint,
-      provider,
-      model,
-      hasApiKey: apiKey !== 'not-needed',
-    });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const probe = await fetch(modelsEndpoint, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const latencyMs = Date.now() - started;
-      if (probe.ok) {
-        console.info('[LabPoc:API] LLM probe OK ->', { modelsEndpoint, latencyMs });
-        res.json({
-          ok: true,
+      if (!baseUrl || !/^https?:\/\//.test(baseUrl)) {
+        res.status(400).json({
+          ok: false,
           provider,
           model,
-          latencyMs,
-          message: `اتصال به سرور مدل با موفقیت برقرار شد (${latencyMs}ms).`,
+          message: 'آدرس سرور مدل (Base URL) معتبر نیست.',
         });
         return;
       }
-      const errBody = await probe.text().catch(() => '');
-      console.error('[LabPoc:API] LLM probe HTTP error ->', probe.status, modelsEndpoint, errBody.slice(0, 400));
-      res.status(502).json({
-        ok: false,
-        provider,
-        model,
-        latencyMs,
-        message: `سرور مدل کد خطای ${probe.status} برگرداند.`,
-      });
-    } catch (err) {
-      console.error('[LabPoc:API] LLM probe exception ->', modelsEndpoint, err);
-      res.status(502).json({
-        ok: false,
-        provider,
-        model,
-        message:
-          err instanceof Error && err.name === 'AbortError'
-            ? 'زمان انتظار برای اتصال به سرور مدل به پایان رسید.'
-            : 'امکان برقراری ارتباط با آدرس سرور مدل وجود نداشت.',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-  });
 
-  // POST /api/settings/test-ocr/ (server-side OCR engine probe)
-  app.post('/api/settings/test-ocr/', async (req, res) => {
-    const current = getLlmSettings();
-    const override = (req.body || {}) as Partial<LlmSettings>;
-    const merged: LlmSettings = {
-      ...current,
-      ...override,
-    };
-
-    const result = await testOcrConnection(merged);
-    if (result.ok) {
-      res.json(result);
-    } else {
-      console.error('[LabPoc:API] OCR test failed ->', result);
-      res.status(502).json(result);
+      const apiKey =
+        process.env[envVarName] || process.env.LLM_API_KEY || 'not-needed';
+      const modelsEndpoint = buildOpenAiEndpoint(baseUrl, '/models');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const probe = await fetch(modelsEndpoint, {
+          method: 'GET',
+          signal: controller.signal,
+          headers: { Authorization: `Bearer ${apiKey}` },
+        });
+        const latencyMs = Date.now() - started;
+        if (probe.ok) {
+          res.json({
+            ok: true,
+            provider,
+            model,
+            latencyMs,
+            message: `اتصال به سرور مدل با موفقیت برقرار شد (${latencyMs}ms).`,
+          });
+          return;
+        }
+        res.status(502).json({
+          ok: false,
+          provider,
+          model,
+          latencyMs,
+          message: `سرور مدل کد خطای ${probe.status} برگرداند.`,
+        });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          provider,
+          model,
+          message:
+            err instanceof Error && err.name === 'AbortError'
+              ? 'زمان انتظار برای اتصال به سرور مدل به پایان رسید.'
+              : 'امکان برقراری ارتباط با آدرس سرور مدل وجود نداشت.',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     }
-  });
+  );
+
+  app.post(
+    '/api/settings/test-ocr/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const current = getLlmSettings();
+      const override = (req.body || {}) as Partial<LlmSettings>;
+      const merged: LlmSettings = {
+        ...current,
+        ...override,
+      };
+
+      const result = await testOcrConnection(merged);
+      if (result.ok) {
+        res.json(result);
+      } else {
+        console.error('[LabPoc:API] OCR test failed ->', result);
+        res.status(502).json(result);
+      }
+    }
+  );
 
   // Central Express error handler for Multer / JSON / API errors
-  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    console.error('[LabPoc:ExpressError]', req.method, req.originalUrl, err);
-    if (res.headersSent) {
-      next(err);
-      return;
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      console.error('[LabPoc:ExpressError]', req.method, req.originalUrl, err);
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'خطای داخلی سرور رخ داد.';
+      res.status(400).json({ error: message });
     }
-    const message = err instanceof Error ? err.message : 'خطای داخلی سرور رخ داد.';
-    res.status(400).json({ error: message });
-  });
+  );
 
   // Mount Vite in dev or serve static dist in production
   if (process.env.NODE_ENV !== 'production') {
@@ -593,16 +1185,18 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '127.0.0.1', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     const active = getLlmSettings();
-    console.log(`LabPoc server listening on http://127.0.0.1:${PORT}`);
+    console.log(`LabPoc server listening on http://0.0.0.0:${PORT}`);
     console.info('[LabPoc:Startup] Config ->', {
       nodeEnv: process.env.NODE_ENV || 'development',
+      mode: DJANGO_BACKEND_URL ? `django-proxy (${DJANGO_BACKEND_URL})` : 'express-standalone',
       ocrEngine: active.ocrEngine,
       localOcrUrl: active.localOcrUrl,
       provider: active.provider,
       llmBaseUrl: active.llmBaseUrl,
       llmModel: active.llmModel,
+      operatorEnvConfigured: Boolean((process.env.OPERATOR_PASSCODE || '').trim()),
     });
   });
 }

@@ -68,11 +68,11 @@ export function ScoreRing({ score, label, size = 'sm' }: ScoreRingProps) {
       </svg>
 
       <div className="absolute inset-0 flex flex-col items-center justify-center leading-none">
-        <span className={`font-mono font-extrabold text-slate-900 tabular-nums ${dims.text}`}>
+        <span className={`font-extrabold text-slate-900 tabular-nums ${dims.text}`}>
           {toPersianDigits(score)}
         </span>
         {size !== 'sm' && (
-          <span className={`mt-0.5 font-mono text-slate-500 tabular-nums ${dims.sub}`}>
+          <span className={`mt-0.5 text-slate-500 tabular-nums ${dims.sub}`}>
             از ۱۰
           </span>
         )}

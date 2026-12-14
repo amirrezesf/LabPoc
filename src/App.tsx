@@ -3,6 +3,8 @@ import { Toaster, toast } from 'sonner';
 import { AddLabResultScreen } from './components/AddLabResultScreen';
 import { AdminSettingsScreen } from './components/AdminSettingsScreen';
 import { AiAnalysisScreen } from './components/AiAnalysisScreen';
+import { AuthScreen } from './components/AuthScreen';
+import { BillingScreen } from './components/BillingScreen';
 import { DashboardScreen } from './components/DashboardScreen';
 import { type FilterMode, MacSidebar } from './components/MacSidebar';
 import { OcrExtractionScreen } from './components/OcrExtractionScreen';
@@ -11,14 +13,22 @@ import { ProcessingQueueScreen } from './components/ProcessingQueueScreen';
 import { ResultDetailScreen } from './components/ResultDetailScreen';
 import { type AppScreen, TopBar } from './components/TopBar';
 import { TrisomyPregnancyScreen } from './components/TrisomyPregnancyScreen';
+import { UsersManagementScreen } from './components/UsersManagementScreen';
 import { useJobSocket } from './hooks/useJobSocket';
 import { useQueueSocket } from './hooks/useQueueSocket';
 import {
   LAB_CATEGORIES,
   type AnalysisJob,
+  type AuthStatusResponse,
   type PaginatedJobsResponse,
   type TestCategory,
+  type UserPublic,
 } from './types/lab';
+import {
+  apiFetch,
+  setApiAuthToken,
+  setUnauthorizedHandler,
+} from './utils/apiClient';
 
 function screenForJob(job: AnalysisJob): AppScreen {
   if (job.status === 'done') return 'detail';
@@ -29,9 +39,18 @@ function screenForJob(job: AnalysisJob): AppScreen {
 }
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
+    operatorConfigured: true,
+    operatorEnvActive: false,
+    needsOperatorBootstrap: false,
+  });
+  const [loadingAuthStatus, setLoadingAuthStatus] = useState(true);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
+
   const [screen, setScreen] = useState<AppScreen>('dashboard');
   const [jobs, setJobs] = useState<AnalysisJob[]>([]);
-  const [loadingJobs, setLoadingJobs] = useState(true);
+  const [loadingJobs, setLoadingJobs] = useState(false);
   const [activeJob, setActiveJob] = useState<AnalysisJob | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<TestCategory | 'all'>('all');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
@@ -40,20 +59,91 @@ export default function App() {
   );
   const [wallpaperError, setWallpaperError] = useState(false);
 
-  const fetchJobs = useCallback(async () => {
+  const loadAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/jobs/?page=1&page_size=50');
+      const res = await fetch('/api/auth/status/');
+      if (res.ok) {
+        const data = (await res.json()) as AuthStatusResponse;
+        setAuthStatus(data);
+      }
+    } finally {
+      setLoadingAuthStatus(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  const clearSession = useCallback((showMessage = false) => {
+    setApiAuthToken(null);
+    setAuthToken(null);
+    setCurrentUser(null);
+    setJobs([]);
+    setActiveJob(null);
+    setScreen('dashboard');
+    if (showMessage) {
+      toast.error('نشست کاربری شما منقضی شد. لطفاً دوباره وارد شوید.');
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearSession(true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearSession]);
+
+  const handleAuthenticated = useCallback(
+    (token: string, user: UserPublic) => {
+      setApiAuthToken(token);
+      setAuthToken(token);
+      setCurrentUser(user);
+      setScreen('dashboard');
+    },
+    []
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout/', { method: 'POST' });
+    } catch {
+      // Ignore network failure on logout
+    }
+    clearSession(false);
+    void loadAuthStatus();
+    toast.success('از حساب کاربری خارج شدید.');
+  }, [clearSession, loadAuthStatus]);
+
+  const fetchJobs = useCallback(async () => {
+    if (!authToken) return;
+    setLoadingJobs(true);
+    try {
+      const res = await apiFetch('/api/jobs/?page=1&page_size=50');
       if (!res.ok) return;
       const data = (await res.json()) as PaginatedJobsResponse;
       setJobs(data.results || []);
     } finally {
       setLoadingJobs(false);
     }
-  }, []);
+  }, [authToken]);
 
   useEffect(() => {
-    void fetchJobs();
-  }, [fetchJobs]);
+    if (authToken && currentUser) {
+      void fetchJobs();
+    }
+  }, [authToken, currentUser, fetchJobs]);
+
+  // Enforce role-restricted screens cleanly in UI as well as server
+  useEffect(() => {
+    if (!currentUser) return;
+    if (
+      currentUser.role !== 'operator' &&
+      (screen === 'settings' || screen === 'users')
+    ) {
+      setScreen('dashboard');
+    }
+  }, [currentUser, screen]);
 
   const activeQueueCount = useMemo(
     () =>
@@ -64,11 +154,12 @@ export default function App() {
 
   const activeJobId = activeJob?.id ?? null;
   const shouldListenJobSocket =
+    Boolean(authToken) &&
     Boolean(activeJobId) &&
     (screen === 'ocr' || screen === 'ocr_review' || screen === 'ai');
 
   const shouldListenQueueSocket =
-    screen === 'queue' || activeQueueCount > 0;
+    Boolean(authToken) && (screen === 'queue' || activeQueueCount > 0);
 
   const handleWsJobUpdate = useCallback((updatedJob: AnalysisJob) => {
     setActiveJob(updatedJob);
@@ -109,9 +200,10 @@ export default function App() {
     );
   }, []);
 
-  useJobSocket(activeJobId, shouldListenJobSocket, handleWsJobUpdate);
+  useJobSocket(activeJobId, shouldListenJobSocket, authToken, handleWsJobUpdate);
   useQueueSocket(
     shouldListenQueueSocket,
+    authToken,
     handleQueueSnapshot,
     handleQueueJobEvent
   );
@@ -120,7 +212,7 @@ export default function App() {
     setActiveJob(job);
     setScreen(screenForJob(job));
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/`);
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/`);
       if (res.ok) {
         const fresh = (await res.json()) as AnalysisJob;
         setActiveJob(fresh);
@@ -131,9 +223,12 @@ export default function App() {
     }
   };
 
-  const handleJobCreated = async (jobId: string) => {
+  const handleJobCreated = async (jobId: string, updatedUser?: UserPublic) => {
+    if (updatedUser) {
+      setCurrentUser(updatedUser);
+    }
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/`);
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/`);
       if (res.ok) {
         const created = (await res.json()) as AnalysisJob;
         setActiveJob(created);
@@ -156,9 +251,10 @@ export default function App() {
       jobs.find((j) => j.id === jobId) ??
       (activeJob?.id === jobId ? activeJob : null);
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry/`, {
-        method: 'POST',
-      });
+      const res = await apiFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/retry/`,
+        { method: 'POST' }
+      );
       if (!res.ok) {
         toast.error('امکان شروع مجدد پردازش وجود نداشت.');
         return;
@@ -188,7 +284,7 @@ export default function App() {
     stayInQueue = false
   ) => {
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/`, {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/`, {
         method: 'DELETE',
       });
       if (!res.ok) {
@@ -212,6 +308,11 @@ export default function App() {
   };
 
   const openAddScreen = (presetCategory?: TestCategory) => {
+    if (currentUser && !currentUser.canAnalyze) {
+      toast.info('برای ثبت آزمایش جدید، ابتدا یکی از طرح‌های تحلیل را انتخاب کنید.');
+      setScreen('billing');
+      return;
+    }
     setAddInitialCategory(
       presetCategory ??
         (screen === 'trisomy'
@@ -262,125 +363,169 @@ export default function App() {
 
       {/* Floating macOS Desktop Application Window */}
       <div className="mac-window-shell mx-auto flex h-full max-w-[1360px] flex-col overflow-hidden rounded-[26px] lg:flex-row print:h-auto print:overflow-visible">
-        <MacSidebar
-          jobs={jobs}
-          activeScreen={screen}
-          selectedCategory={selectedCategory}
-          filterMode={filterMode}
-          onSelectView={handleSidebarSelectView}
-          onOpenTrisomySection={() => setScreen('trisomy')}
-          onOpenQueue={() => setScreen('queue')}
-          onOpenSettings={() => setScreen('settings')}
-          onNavigateHome={() => {
-            setSelectedCategory('all');
-            setFilterMode('all');
-            goDashboard();
-          }}
-        />
-
-        <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[26px] lg:rounded-r-none print:h-auto print:overflow-visible">
-          <TopBar
-            currentScreen={screen}
-            titleText={titlebarText}
-            activeQueueCount={activeQueueCount}
-            onNavigateDashboard={goDashboard}
-            onNavigateTrisomy={() => setScreen('trisomy')}
-            onNavigateQueue={() => setScreen('queue')}
-            onNavigateSettings={() => setScreen('settings')}
-            onNavigateAdd={() => openAddScreen()}
-          />
-
-          <main className="mac-content-scroll my-1.5 mr-0 ml-2 min-h-0 flex-1 overflow-y-auto overflow-x-hidden sm:ml-3 print:m-0 print:overflow-visible">
-            {screen === 'dashboard' && (
-              <DashboardScreen
-                jobs={jobs}
-                loading={loadingJobs}
-                selectedCategory={selectedCategory}
-                filterMode={filterMode}
-                onCategoryChange={setSelectedCategory}
-                onFilterModeChange={setFilterMode}
-                onAddNew={() => openAddScreen()}
-                onOpenQueue={() => setScreen('queue')}
-                onSelectJob={handleSelectJob}
+        {!currentUser ? (
+          <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-[26px]">
+            {loadingAuthStatus ? (
+              <div className="flex flex-1 items-center justify-center p-8 text-sm font-medium text-slate-600">
+                در حال آماده‌سازی سامانه...
+              </div>
+            ) : (
+              <AuthScreen
+                authStatus={authStatus}
+                onAuthenticated={handleAuthenticated}
+                onRefreshStatus={loadAuthStatus}
               />
             )}
+          </div>
+        ) : (
+          <>
+            <MacSidebar
+              user={currentUser}
+              jobs={jobs}
+              activeScreen={screen}
+              selectedCategory={selectedCategory}
+              filterMode={filterMode}
+              onSelectView={handleSidebarSelectView}
+              onOpenTrisomySection={() => setScreen('trisomy')}
+              onOpenQueue={() => setScreen('queue')}
+              onOpenBilling={() => setScreen('billing')}
+              onOpenUsers={() => setScreen('users')}
+              onOpenSettings={() => setScreen('settings')}
+              onNavigateHome={() => {
+                setSelectedCategory('all');
+                setFilterMode('all');
+                goDashboard();
+              }}
+              onLogout={() => void handleLogout()}
+            />
 
-            {screen === 'trisomy' && (
-              <TrisomyPregnancyScreen
-                jobs={jobs}
-                onAddTrisomy={() =>
-                  openAddScreen('غربالگری بارداری و تریزومی')
-                }
-                onSelectJob={handleSelectJob}
+            <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[26px] lg:rounded-r-none print:h-auto print:overflow-visible">
+              <TopBar
+                user={currentUser}
+                currentScreen={screen}
+                titleText={titlebarText}
+                activeQueueCount={activeQueueCount}
+                onNavigateDashboard={goDashboard}
+                onNavigateTrisomy={() => setScreen('trisomy')}
+                onNavigateQueue={() => setScreen('queue')}
+                onNavigateBilling={() => setScreen('billing')}
+                onNavigateUsers={() => setScreen('users')}
+                onNavigateSettings={() => setScreen('settings')}
+                onNavigateAdd={() => openAddScreen()}
+                onLogout={() => void handleLogout()}
               />
-            )}
 
-            {screen === 'queue' && (
-              <ProcessingQueueScreen
-                jobs={jobs}
-                onOpenJob={handleSelectJob}
-                onRetryJob={(id) => void handleRetryJob(id, true)}
-                onDeleteJob={(id) => void handleDeleteJob(id, true)}
-                onAddNew={() => openAddScreen()}
-              />
-            )}
+              <main className="mac-content-scroll my-1.5 mr-0 ml-2 min-h-0 flex-1 overflow-y-auto overflow-x-hidden sm:ml-3 print:m-0 print:overflow-visible">
+                {screen === 'dashboard' && (
+                  <DashboardScreen
+                    isOperator={currentUser.role === 'operator'}
+                    jobs={jobs}
+                    loading={loadingJobs}
+                    selectedCategory={selectedCategory}
+                    filterMode={filterMode}
+                    onCategoryChange={setSelectedCategory}
+                    onFilterModeChange={setFilterMode}
+                    onAddNew={() => openAddScreen()}
+                    onOpenQueue={() => setScreen('queue')}
+                    onSelectJob={handleSelectJob}
+                  />
+                )}
 
-            {screen === 'add' && (
-              <AddLabResultScreen
-                key={addInitialCategory}
-                initialCategory={addInitialCategory}
-                onCancel={goDashboard}
-                onJobCreated={handleJobCreated}
-              />
-            )}
+                {screen === 'trisomy' && (
+                  <TrisomyPregnancyScreen
+                    jobs={jobs}
+                    onAddTrisomy={() =>
+                      openAddScreen('غربالگری بارداری و تریزومی')
+                    }
+                    onSelectJob={handleSelectJob}
+                  />
+                )}
 
-            {screen === 'ocr' && activeJob && (
-              <OcrExtractionScreen
-                job={activeJob}
-                onBackToDashboard={goDashboard}
-              />
-            )}
+                {screen === 'queue' && (
+                  <ProcessingQueueScreen
+                    isOperator={currentUser.role === 'operator'}
+                    jobs={jobs}
+                    onOpenJob={handleSelectJob}
+                    onRetryJob={(id) => void handleRetryJob(id, true)}
+                    onDeleteJob={(id) => void handleDeleteJob(id, true)}
+                    onAddNew={() => openAddScreen()}
+                  />
+                )}
 
-            {screen === 'ocr_review' && activeJob && (
-              <OcrReviewScreen
-                job={activeJob}
-                onConfirmed={(updatedJob) => {
-                  setActiveJob(updatedJob);
-                  setJobs((prev) =>
-                    prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
-                  );
-                  setScreen('ai');
-                }}
-                onReextractOcr={(id) => void handleRetryJob(id)}
-                onBackToDashboard={goDashboard}
-              />
-            )}
+                {screen === 'add' && (
+                  <AddLabResultScreen
+                    key={addInitialCategory}
+                    user={currentUser}
+                    initialCategory={addInitialCategory}
+                    onCancel={goDashboard}
+                    onJobCreated={handleJobCreated}
+                    onOpenBilling={() => setScreen('billing')}
+                  />
+                )}
 
-            {screen === 'ai' && activeJob && (
-              <AiAnalysisScreen
-                job={activeJob}
-                onRetry={() => handleRetryJob(activeJob.id)}
-                onEditOcr={() => setScreen('ocr_review')}
-                onBackToDashboard={goDashboard}
-              />
-            )}
+                {screen === 'ocr' && activeJob && (
+                  <OcrExtractionScreen
+                    job={activeJob}
+                    onBackToDashboard={goDashboard}
+                  />
+                )}
 
-            {screen === 'detail' && activeJob && (
-              <ResultDetailScreen
-                job={activeJob}
-                onBack={goDashboard}
-                onRetry={(id) => handleRetryJob(id)}
-                onEditOcr={(targetJob) => {
-                  setActiveJob(targetJob);
-                  setScreen('ocr_review');
-                }}
-                onDelete={(id) => handleDeleteJob(id)}
-              />
-            )}
+                {screen === 'ocr_review' && activeJob && (
+                  <OcrReviewScreen
+                    job={activeJob}
+                    onConfirmed={(updatedJob) => {
+                      setActiveJob(updatedJob);
+                      setJobs((prev) =>
+                        prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                      );
+                      setScreen('ai');
+                    }}
+                    onReextractOcr={(id) => void handleRetryJob(id)}
+                    onBackToDashboard={goDashboard}
+                  />
+                )}
 
-            {screen === 'settings' && <AdminSettingsScreen />}
-          </main>
-        </div>
+                {screen === 'ai' && activeJob && (
+                  <AiAnalysisScreen
+                    job={activeJob}
+                    onRetry={() => handleRetryJob(activeJob.id)}
+                    onEditOcr={() => setScreen('ocr_review')}
+                    onBackToDashboard={goDashboard}
+                  />
+                )}
+
+                {screen === 'detail' && activeJob && (
+                  <ResultDetailScreen
+                    job={activeJob}
+                    onBack={goDashboard}
+                    onRetry={(id) => handleRetryJob(id)}
+                    onEditOcr={(targetJob) => {
+                      setActiveJob(targetJob);
+                      setScreen('ocr_review');
+                    }}
+                    onDelete={(id) => handleDeleteJob(id)}
+                  />
+                )}
+
+                {screen === 'billing' && (
+                  <BillingScreen
+                    user={currentUser}
+                    onUserUpdated={setCurrentUser}
+                    onGoAddTest={() => openAddScreen()}
+                  />
+                )}
+
+                {screen === 'users' && currentUser.role === 'operator' && (
+                  <UsersManagementScreen />
+                )}
+
+                {screen === 'settings' && currentUser.role === 'operator' && (
+                  <AdminSettingsScreen />
+                )}
+              </main>
+            </div>
+          </>
+        )}
       </div>
 
       <Toaster

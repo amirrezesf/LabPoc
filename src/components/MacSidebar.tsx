@@ -6,20 +6,24 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  CreditCard,
   Droplets,
   FlaskConical,
   HeartPulse,
   LayoutGrid,
+  LogOut,
   Pill,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Stethoscope,
+  Users,
 } from 'lucide-react';
 import {
   LAB_CATEGORIES,
   type AnalysisJob,
   type TestCategory,
+  type UserPublic,
 } from '../types/lab';
 import { toPersianDigits } from '../utils/formatters';
 import type { AppScreen } from './TopBar';
@@ -27,6 +31,7 @@ import type { AppScreen } from './TopBar';
 export type FilterMode = 'all' | 'attention' | 'optimal';
 
 interface MacSidebarProps {
+  user: UserPublic;
   jobs: AnalysisJob[];
   activeScreen: AppScreen;
   selectedCategory: TestCategory | 'all';
@@ -34,8 +39,11 @@ interface MacSidebarProps {
   onSelectView: (category: TestCategory | 'all', mode: FilterMode) => void;
   onOpenTrisomySection: () => void;
   onOpenQueue: () => void;
+  onOpenBilling: () => void;
+  onOpenUsers: () => void;
   onOpenSettings: () => void;
   onNavigateHome: () => void;
+  onLogout: () => void;
 }
 
 function getCategoryIcon(category: TestCategory) {
@@ -60,6 +68,7 @@ function getCategoryIcon(category: TestCategory) {
 }
 
 export function MacSidebar({
+  user,
   jobs,
   activeScreen,
   selectedCategory,
@@ -67,10 +76,14 @@ export function MacSidebar({
   onSelectView,
   onOpenTrisomySection,
   onOpenQueue,
+  onOpenBilling,
+  onOpenUsers,
   onOpenSettings,
   onNavigateHome,
+  onLogout,
 }: MacSidebarProps) {
   const [categoriesExpanded, setCategoriesExpanded] = useState(false);
+  const isOperator = user.role === 'operator';
 
   const categoryCounts: Record<string, number> = {};
   let optimalCount = 0;
@@ -156,7 +169,7 @@ export function MacSidebar({
                 <LayoutGrid className="h-4 w-4 text-teal-700" aria-hidden="true" />
                 <span>همه آزمایش‌ها</span>
               </span>
-              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              <span className="text-[11px] text-slate-500 tabular-nums">
                 {toPersianDigits(jobs.length)}
               </span>
             </button>
@@ -179,7 +192,7 @@ export function MacSidebar({
                 />
                 <span>وضعیت مطلوب</span>
               </span>
-              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              <span className="text-[11px] text-slate-500 tabular-nums">
                 {toPersianDigits(optimalCount)}
               </span>
             </button>
@@ -202,7 +215,7 @@ export function MacSidebar({
                 />
                 <span>نیازمند پیگیری</span>
               </span>
-              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              <span className="text-[11px] text-slate-500 tabular-nums">
                 {toPersianDigits(attentionCount)}
               </span>
             </button>
@@ -226,7 +239,7 @@ export function MacSidebar({
                 <span>صف پردازش آزمایش‌ها</span>
               </span>
               <span
-                className={`font-mono text-[11px] tabular-nums ${
+                className={`text-[11px] tabular-nums ${
                   activeQueueCount > 0
                     ? 'font-bold text-teal-800'
                     : failedCount > 0
@@ -258,7 +271,7 @@ export function MacSidebar({
                 <Baby className="h-4 w-4 shrink-0 text-teal-700" aria-hidden="true" />
                 <span className="truncate">غربالگری تریزومی بارداری</span>
               </span>
-              <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              <span className="text-[11px] text-slate-500 tabular-nums">
                 {toPersianDigits(trisomyCount)}
               </span>
             </button>
@@ -318,7 +331,7 @@ export function MacSidebar({
                         <span className="truncate">{category}</span>
                       </span>
                       {count > 0 && (
-                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        <span className="text-[11px] text-slate-500 tabular-nums">
                           {toPersianDigits(count)}
                         </span>
                       )}
@@ -330,30 +343,118 @@ export function MacSidebar({
           </div>
         </div>
 
-        {/* System / Admin Settings */}
-        <div className="mt-6 border-t border-white/60 pt-4">
-          <div className="px-2.5 pb-1 text-[11px] font-semibold text-slate-500">
-            مدیریت سیستم
-          </div>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
-              activeScreen === 'settings'
-                ? 'bg-white/90 text-teal-800 shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.95)]'
-                : 'text-slate-700 hover:bg-white/45'
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <SlidersHorizontal
-                className={`h-4 w-4 ${
-                  activeScreen === 'settings' ? 'text-teal-700' : 'text-slate-500'
+        {/* Role Section (Operator Clinic Tools OR Patient Billing) + Account Footer */}
+        <div className="mt-6 space-y-3 border-t border-white/60 pt-4">
+          {isOperator ? (
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold text-slate-500">
+                مدیریت کلینیک
+              </div>
+              <button
+                type="button"
+                onClick={onOpenUsers}
+                className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  activeScreen === 'users'
+                    ? 'bg-white/90 text-teal-800 shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.95)]'
+                    : 'text-slate-700 hover:bg-white/45'
                 }`}
-                aria-hidden="true"
-              />
-              <span>تنظیمات مدل و پرامپت</span>
-            </span>
-          </button>
+              >
+                <span className="flex items-center gap-2">
+                  <Users
+                    className={`h-4 w-4 ${
+                      activeScreen === 'users' ? 'text-teal-700' : 'text-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>کاربران و بیماران</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  activeScreen === 'settings'
+                    ? 'bg-white/90 text-teal-800 shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.95)]'
+                    : 'text-slate-700 hover:bg-white/45'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <SlidersHorizontal
+                    className={`h-4 w-4 ${
+                      activeScreen === 'settings'
+                        ? 'text-teal-700'
+                        : 'text-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>تنظیمات مدل و پرامپت</span>
+                </span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[11px] font-semibold text-slate-500">
+                اشتراک و تعرفه
+              </div>
+              <button
+                type="button"
+                onClick={onOpenBilling}
+                className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  activeScreen === 'billing'
+                    ? 'bg-white/90 text-teal-800 shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.95)]'
+                    : 'text-slate-700 hover:bg-white/45'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <CreditCard
+                    className={`h-4 w-4 ${
+                      activeScreen === 'billing'
+                        ? 'text-teal-700'
+                        : 'text-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>طرح‌ها و پرداخت</span>
+                </span>
+                <span
+                  className={`text-[11px] tabular-nums ${
+                    user.canAnalyze ? 'text-teal-700' : 'text-amber-700'
+                  }`}
+                >
+                  {user.hasActiveUnlimited
+                    ? 'نامحدود'
+                    : toPersianDigits(user.analysisCredits)}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {/* Signed-in User Summary + Sign Out */}
+          <div className="lab-glass-well flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-bold text-slate-900">
+                {user.fullName}
+              </div>
+              <div className="truncate text-[11px] text-slate-500">
+                {isOperator
+                  ? 'اپراتور کلینیک · رایگان'
+                  : user.hasActiveUnlimited
+                    ? 'بیمار · اشتراک فعال'
+                    : `بیمار · ${toPersianDigits(user.analysisCredits)} اعتبار`}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label="خروج از حساب"
+              title="خروج از حساب"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-slate-500 transition-colors hover:bg-white/80 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            >
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
     </aside>

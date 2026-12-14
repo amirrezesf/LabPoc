@@ -20,6 +20,7 @@ import { formatShamsiDate, toPersianDigits } from '../utils/formatters';
 type QueueFilter = 'active' | 'failed' | 'all';
 
 interface ProcessingQueueScreenProps {
+  isOperator?: boolean;
   jobs: AnalysisJob[];
   onOpenJob: (job: AnalysisJob) => void;
   onRetryJob: (jobId: string) => void;
@@ -82,6 +83,7 @@ function getStageSubtitle(job: AnalysisJob): string {
 }
 
 export function ProcessingQueueScreen({
+  isOperator = false,
   jobs,
   onOpenJob,
   onRetryJob,
@@ -234,6 +236,14 @@ export function ProcessingQueueScreen({
                       <span className="font-medium text-teal-800">
                         {job.category}
                       </span>
+                      {isOperator && job.owner_name && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-slate-700">
+                            {job.owner_name}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{formatShamsiDate(job.created_at)}</span>
                       <span aria-hidden="true">·</span>
@@ -260,7 +270,7 @@ export function ProcessingQueueScreen({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
-                    <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                    <span className="text-sm font-bold text-slate-900 tabular-nums">
                       {toPersianDigits(job.progress)}٪
                     </span>
                   </div>

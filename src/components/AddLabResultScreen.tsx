@@ -8,6 +8,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  CreditCard,
   Dna,
   FileCheck2,
   FileText,
@@ -16,13 +17,16 @@ import {
   Tag,
   Trash2,
   Upload,
+  UserCheck,
 } from 'lucide-react';
 import {
   LAB_CATEGORIES,
   TRISOMY_TEST_TYPES,
   type TestCategory,
   type TrisomyTestType,
+  type UserPublic,
 } from '../types/lab';
+import { apiFetch } from '../utils/apiClient';
 import { toPersianDigits } from '../utils/formatters';
 import { generateSampleLabReportFiles } from '../utils/sampleReportGenerator';
 
@@ -33,9 +37,11 @@ interface SelectedImage {
 }
 
 interface AddLabResultScreenProps {
+  user: UserPublic;
   initialCategory?: TestCategory;
   onCancel: () => void;
-  onJobCreated: (jobId: string) => void;
+  onJobCreated: (jobId: string, updatedUser?: UserPublic) => void;
+  onOpenBilling: () => void;
 }
 
 const GENERAL_TITLE_SUGGESTIONS = [
@@ -75,10 +81,13 @@ const TRISOMY_TYPE_OPTIONS: Array<{
 ];
 
 export function AddLabResultScreen({
+  user,
   initialCategory,
   onCancel,
   onJobCreated,
+  onOpenBilling,
 }: AddLabResultScreenProps) {
+  const isOperator = user.role === 'operator';
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<TestCategory>(
     initialCategory ?? LAB_CATEGORIES[0]
@@ -86,12 +95,15 @@ export function AddLabResultScreen({
   const [trisomyType, setTrisomyType] = useState<TrisomyTestType>(
     TRISOMY_TEST_TYPES[0]
   );
+  const [selectedOwnerId, setSelectedOwnerId] = useState<string>('');
+  const [patients, setPatients] = useState<UserPublic[]>([]);
   const [patientContext, setPatientContext] = useState('');
   const [showPatientContext, setShowPatientContext] = useState(false);
   const [images, setImages] = useState<SelectedImage[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [generatingSample, setGeneratingSample] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [paymentRequired, setPaymentRequired] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
   const galleryInputRef = useRef<HTMLInputElement>(null);
@@ -106,6 +118,27 @@ export function AddLabResultScreen({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isOperator) return;
+    let active = true;
+    const loadPatients = async () => {
+      try {
+        const res = await apiFetch('/api/users/');
+        if (!res.ok) return;
+        const data = (await res.json()) as { users?: UserPublic[] };
+        if (active && Array.isArray(data.users)) {
+          setPatients(data.users.filter((u) => u.role === 'patient'));
+        }
+      } catch {
+        // Optional helper dropdown
+      }
+    };
+    void loadPatients();
+    return () => {
+      active = false;
+    };
+  }, [isOperator]);
 
   const categoryMenuItems: MenuEntry[] = useMemo(
     () =>
@@ -181,12 +214,17 @@ export function AddLabResultScreen({
     }
   };
 
-  const canSubmit = title.trim().length > 0 && images.length > 0 && !submitting;
+  const canSubmit =
+    user.canAnalyze &&
+    title.trim().length > 0 &&
+    images.length > 0 &&
+    !submitting;
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
     setErrorMsg(null);
+    setPaymentRequired(false);
 
     try {
       const formData = new FormData();
@@ -198,21 +236,27 @@ export function AddLabResultScreen({
       if (patientContext.trim()) {
         formData.append('patient_context', patientContext.trim());
       }
+      if (isOperator && selectedOwnerId) {
+        formData.append('owner_id', selectedOwnerId);
+      }
       for (const item of images) {
         formData.append('images', item.file, item.file.name);
       }
 
-      const response = await fetch('/api/jobs/', {
+      const response = await apiFetch('/api/jobs/', {
         method: 'POST',
         body: formData,
       });
 
       const data = await response.json();
       if (!response.ok) {
+        if (response.status === 402 || data.code === 'PAYMENT_REQUIRED') {
+          setPaymentRequired(true);
+        }
         throw new Error(data.error || 'خطا در ارسال تصاویر به سرور');
       }
 
-      onJobCreated(data.job_id);
+      onJobCreated(data.job_id, data.user as UserPublic | undefined);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'ارسال تصاویر با خطا مواجه شد.'
@@ -241,12 +285,44 @@ export function AddLabResultScreen({
         </Button>
       </div>
 
+      {!user.canAnalyze && !isOperator && (
+        <GlassCard className="mt-6 rounded-2xl border border-amber-200 bg-amber-50/75 p-5">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-amber-900">
+                نیاز به فعال‌سازی طرح یا پرداخت هزینه تک‌آزمایش
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-amber-800">
+                برای ثبت و تحلیل برگه آزمایش، ابتدا هزینه یک تحلیل (۸۹,۰۰۰ تومان) یا یکی از بسته‌های اشتراکی را انتخاب و فعال کنید.
+              </p>
+            </div>
+            <Button
+              variant="filled"
+              icon={<CreditCard className="h-4 w-4" aria-hidden="true" />}
+              onClick={onOpenBilling}
+              className="shrink-0 self-start sm:self-auto"
+            >
+              انتخاب طرح و پرداخت
+            </Button>
+          </div>
+        </GlassCard>
+      )}
+
       {errorMsg && (
         <div
           role="alert"
-          className="mt-6 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800"
+          className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800"
         >
-          {errorMsg}
+          <span>{errorMsg}</span>
+          {paymentRequired && (
+            <Button
+              variant="filled"
+              onClick={onOpenBilling}
+              className="!min-h-[34px] !px-3 !text-xs"
+            >
+              پرداخت و فعال‌سازی
+            </Button>
+          )}
         </div>
       )}
 
@@ -322,6 +398,32 @@ export function AddLabResultScreen({
                 items={categoryMenuItems}
               />
             </div>
+
+            {/* Optional Clinic Operator Assignment to Registered Patient */}
+            {isOperator && patients.length > 0 && (
+              <div className="mt-5 border-t border-slate-900/10 pt-4">
+                <label
+                  htmlFor="assign-patient-select"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-800"
+                >
+                  <UserCheck className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
+                  <span>ثبت در پرونده بیمار (اختیاری — رایگان برای اپراتور)</span>
+                </label>
+                <select
+                  id="assign-patient-select"
+                  value={selectedOwnerId}
+                  onChange={(e) => setSelectedOwnerId(e.target.value)}
+                  className="mt-2 h-[42px] w-full rounded-[14px] border border-white/80 bg-white/75 px-3 text-xs font-medium text-slate-800 outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  <option value="">پرونده عمومی پذیرش کلینیک</option>
+                  {patients.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.fullName} (@{p.username})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Optional Patient Context Accordion (collapsed by default) */}
             {!isTrisomyCategory && (

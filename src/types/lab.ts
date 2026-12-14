@@ -113,6 +113,67 @@ export interface AiAnalysisResult {
   trisomy_details?: TrisomyDetails;
 }
 
+export type UserRole = 'operator' | 'patient';
+
+export type BillingPlanId =
+  | 'none'
+  | 'pay_per_test'
+  | 'pack_5'
+  | 'monthly_unlimited';
+
+export type JobBillingMode = 'operator_exempt' | Exclude<BillingPlanId, 'none'>;
+
+export interface BillingPlanOption {
+  id: Exclude<BillingPlanId, 'none'>;
+  titleFa: string;
+  subtitleFa: string;
+  priceToman: number;
+  creditsAdded: number;
+  durationDays: number | null;
+  unlimited: boolean;
+  recommended?: boolean;
+  featuresFa: string[];
+}
+
+export interface UserPublic {
+  id: string;
+  username: string;
+  fullName: string;
+  phone?: string;
+  role: UserRole;
+  billingExempt: boolean;
+  activePlan: BillingPlanId;
+  analysisCredits: number;
+  unlimitedUntil: string | null;
+  hasActiveUnlimited: boolean;
+  canAnalyze: boolean;
+  createdAt: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  planId: Exclude<BillingPlanId, 'none'>;
+  planTitleFa: string;
+  amountToman: number;
+  creditsGranted: number;
+  paymentMethod: 'online_gateway' | 'clinic_counter';
+  referenceCode: string;
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  operatorConfigured: boolean;
+  operatorEnvActive: boolean;
+  needsOperatorBootstrap: boolean;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  user: UserPublic;
+}
+
 export interface AnalysisJob {
   id: string;
   title: string;
@@ -120,6 +181,10 @@ export interface AnalysisJob {
   category_auto?: boolean;
   trisomy_type?: TrisomyTestType;
   patient_context?: string;
+  owner_id?: string;
+  owner_name?: string;
+  billing_mode?: JobBillingMode;
+  payment_amount_toman?: number;
   status: JobStatus;
   stage: PipelineStage;
   progress: number;

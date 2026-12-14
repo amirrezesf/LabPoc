@@ -313,6 +313,7 @@ export function ResultDetailScreen({
                 </div>
                 <p className="mt-1.5 text-xs font-medium text-slate-600">
                   {ai.test_type || 'آزمایش پزشکی'} · {toPersianDigits(job.page_count)} صفحه
+                  {job.owner_name ? ` · ${job.owner_name}` : ''}
                 </p>
                 {ai.test_categories && ai.test_categories.length > 0 && (
                   <p className="mt-1 text-[11px] text-slate-500">
@@ -359,7 +360,7 @@ export function ResultDetailScreen({
                       {ai.trisomy_details.fetal_fraction_percent !== null && (
                         <div className="flex items-center justify-between">
                           <span>کسر جنینی (Fetal Fraction)</span>
-                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                          <span className="font-semibold text-slate-900 tabular-nums">
                             {toPersianDigits(ai.trisomy_details.fetal_fraction_percent)}٪
                           </span>
                         </div>
@@ -400,7 +401,7 @@ export function ResultDetailScreen({
                     {typeof job.dart_health_score === 'number' && (
                       <div className="mt-4 flex w-full items-center justify-between border-t border-slate-900/10 pt-3 text-xs text-slate-600">
                         <span>شاخص بالینی استاندارد</span>
-                        <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                        <span className="font-semibold text-slate-800 tabular-nums">
                           {toPersianDigits(job.dart_health_score)} / ۵
                         </span>
                       </div>
@@ -533,7 +534,7 @@ export function ResultDetailScreen({
                               {item.numeric_risk && (
                                 <span
                                   dir="ltr"
-                                  className="font-mono font-semibold text-slate-700 tabular-nums"
+                                  className="font-semibold text-slate-700 tabular-nums"
                                 >
                                   {item.numeric_risk}
                                 </span>
@@ -590,7 +591,7 @@ export function ResultDetailScreen({
                         />
                         <span>
                           فیلدهای ناخوانا یا ناقص در تصویر:{' '}
-                          <span dir="ltr" className="font-mono font-semibold">
+                          <span dir="ltr" className="font-semibold">
                             {visibleUnreadableFields.join(', ')}
                           </span>
                         </span>
@@ -702,7 +703,7 @@ export function ResultDetailScreen({
                               <span>محدوده مرجع: </span>
                               <span
                                 dir="auto"
-                                className="inline-block font-mono text-slate-700 tabular-nums"
+                                className="inline-block text-slate-700 tabular-nums"
                               >
                                 {factor.reference_range || '—'}
                               </span>
@@ -718,13 +719,13 @@ export function ResultDetailScreen({
                                 className={
                                   displayVal.isPersian
                                     ? 'text-sm font-bold text-slate-900'
-                                    : 'font-mono text-base font-bold text-slate-900 tabular-nums'
+                                    : 'text-base font-bold text-slate-900 tabular-nums'
                                 }
                               >
                                 {displayVal.text}
                               </span>
                               {factor.unit && (
-                                <span className="ml-1.5 font-mono text-xs text-slate-500">
+                                <span className="ml-1.5 text-xs text-slate-500">
                                   {factor.unit}
                                 </span>
                               )}
@@ -767,7 +768,7 @@ export function ResultDetailScreen({
                                 </div>
                                 <div
                                   dir="ltr"
-                                  className="mt-1 flex justify-between font-mono text-[10px] text-slate-500 tabular-nums"
+                                  className="mt-1 flex justify-between text-[10px] text-slate-500 tabular-nums"
                                 >
                                   <span>min: {factor.reference_min}</span>
                                   <span>max: {factor.reference_max}</span>
@@ -808,7 +809,7 @@ export function ResultDetailScreen({
                 {showOcrText && (
                   <pre
                     dir="auto"
-                    className="max-h-96 overflow-auto border-t border-white/65 bg-white/45 p-6 font-mono text-xs leading-relaxed text-slate-700 whitespace-pre-wrap"
+                    className="max-h-96 overflow-auto border-t border-white/65 bg-white/45 p-6 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap"
                   >
                     {job.ocr_text}
                   </pre>

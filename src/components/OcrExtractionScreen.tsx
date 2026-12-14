@@ -1,4 +1,5 @@
 import { Button } from 'glisse';
+import { AuthImage } from './AuthImage';
 import { GlassCard } from './GlassCard';
 import { AlertTriangle, CheckCircle2, Clock, Loader2 } from 'lucide-react';
 import type { AnalysisJob } from '../types/lab';
@@ -55,7 +56,7 @@ export function OcrExtractionScreen({
               />
             </svg>
             <div className="absolute inset-0 flex flex-col items-center justify-center">
-              <span className="font-mono text-2xl font-bold text-slate-900 tabular-nums">
+              <span className="text-2xl font-bold text-slate-900 tabular-nums">
                 {toPersianDigits(ocrPercent)}٪
               </span>
               <span className="mt-0.5 text-[11px] font-medium text-slate-500">
@@ -97,7 +98,7 @@ export function OcrExtractionScreen({
                 }`}
               >
                 <div className="flex items-start gap-3">
-                  <img
+                  <AuthImage
                     src={page.url}
                     alt={`صفحه ${toPersianDigits(page.pageNumber)}`}
                     className="h-14 w-11 shrink-0 rounded-lg border border-slate-200 object-cover"

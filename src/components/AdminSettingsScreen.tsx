@@ -34,6 +34,7 @@ import type {
   TestConnectionResponse,
   TestOcrResponse,
 } from '../types/lab';
+import { apiFetch } from '../utils/apiClient';
 import { toPersianDigits } from '../utils/formatters';
 
 type SettingsTab = 'ocr' | 'llm' | 'prompt';
@@ -168,7 +169,7 @@ export function AdminSettingsScreen() {
     let active = true;
     const load = async () => {
       try {
-        const res = await fetch('/api/settings/');
+        const res = await apiFetch('/api/settings/');
         if (!res.ok) throw new Error('خطا در دریافت تنظیمات سرور');
         const data = (await res.json()) as SettingsResponse;
         if (!active) return;
@@ -235,7 +236,7 @@ export function AdminSettingsScreen() {
     if (!settings) return;
     setSaving(true);
     try {
-      const res = await fetch('/api/settings/', {
+      const res = await apiFetch('/api/settings/', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings),
@@ -262,7 +263,7 @@ export function AdminSettingsScreen() {
     if (!settings) return;
     setTesting(true);
     try {
-      const res = await fetch('/api/settings/test/', {
+      const res = await apiFetch('/api/settings/test/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -289,7 +290,7 @@ export function AdminSettingsScreen() {
     if (!settings) return;
     setOcrTesting(true);
     try {
-      const res = await fetch('/api/settings/test-ocr/', {
+      const res = await apiFetch('/api/settings/test-ocr/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings),
@@ -318,7 +319,7 @@ export function AdminSettingsScreen() {
         ? '/api/settings/reset-trisomy-prompt/'
         : '/api/settings/reset-prompt/';
     try {
-      const res = await fetch(endpoint, { method: 'POST' });
+      const res = await apiFetch(endpoint, { method: 'POST' });
       if (!res.ok) throw new Error('خطا در بازگردانی پرامپت');
       const data = (await res.json()) as SettingsResponse;
       setSettings(data.settings);
@@ -528,7 +529,7 @@ export function AdminSettingsScreen() {
                     >
                       حداقل امتیاز وضوح
                     </label>
-                    <span className="font-mono text-teal-800 tabular-nums">
+                    <span className="text-teal-800 tabular-nums">
                       {toPersianDigits(settings.minOcrQuality)} / ۱۰۰
                     </span>
                   </div>
@@ -1399,7 +1400,7 @@ export function AdminSettingsScreen() {
                     title={item.label}
                     className="rounded-lg border border-slate-900/10 bg-white/75 px-2 py-1 text-[11px] font-medium text-teal-900 transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
                   >
-                    <span dir="ltr" className="font-mono font-bold">
+                    <span dir="ltr" className="font-bold">
                       {item.token}
                     </span>
                     <span className="mr-1 text-slate-500">({item.label})</span>
@@ -1428,7 +1429,7 @@ export function AdminSettingsScreen() {
                 <span className="font-semibold text-slate-800">
                   فیلدهای متصل به رابط کاربری:{' '}
                 </span>
-                <span dir="ltr" className="font-mono text-teal-800">
+                <span dir="ltr" className="text-teal-800">
                   {promptTarget === 'trisomy'
                     ? 'is_cfdna_report, fetal_fraction_percent, fetal_sex, main_results[], additional_results[], unreadable_fields[], notes[], test_type, test_categories[], summary_fa, possible_reasons[]'
                     : 'suggested_category, test_categories[], clinical_significance, reference_min, reference_max, tags (۵ سطحی)'}
@@ -1456,7 +1457,7 @@ export function AdminSettingsScreen() {
                 }
                 rows={19}
                 spellCheck={false}
-                className="w-full resize-y bg-transparent p-2 font-mono text-xs leading-relaxed text-slate-800 outline-none"
+                className="w-full resize-y bg-transparent p-2 text-xs leading-relaxed text-slate-800 outline-none"
               />
             </div>
           </GlassCard>

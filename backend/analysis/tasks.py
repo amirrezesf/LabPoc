@@ -50,18 +50,21 @@ def _render_general_prompt(template: str, job: AnalysisJob, combined_ocr: str) -
 
 
 def _render_trisomy_prompt(template: str, job: AnalysisJob, combined_ocr: str) -> str:
+    trisomy_label = (job.trisomy_type or "").strip() or "غربالگری بارداری و تریزومی (cfDNA / NIPT)"
     rendered = (
         template.replace("{{TITLE}}", job.title)
-        .replace("{{TRISOMY_TYPE}}", "غربالگری بارداری و تریزومی (cfDNA / NIPT)")
+        .replace("{{TRISOMY_TYPE}}", trisomy_label)
     )
     if "{{OCR_TEXT}}" in rendered:
         return rendered.replace("{{OCR_TEXT}}", combined_ocr)
     return f"{rendered.strip()}\n\n<ocr_text>\n{combined_ocr}\n</ocr_text>"
 
 
-def _broadcast(job: AnalysisJob, event_type: str, message: str = "") -> None:
+def broadcast_job_event(job: AnalysisJob, event_type: str, message: str = "") -> None:
     try:
         channel_layer = get_channel_layer()
+        if not channel_layer:
+            return
         payload = {
             "type": event_type,
             "job": AnalysisJobDetailSerializer(job).data,
@@ -72,8 +75,39 @@ def _broadcast(job: AnalysisJob, event_type: str, message: str = "") -> None:
             f"job_{job.id}",
             {"type": "job_update", "payload": payload},
         )
+        async_to_sync(channel_layer.group_send)(
+            "queue_operators",
+            {"type": "job_update", "payload": payload},
+        )
+        if job.user_id:
+            async_to_sync(channel_layer.group_send)(
+                f"queue_user_{job.user_id}",
+                {"type": "job_update", "payload": payload},
+            )
     except Exception:
         logger.exception("[job=%s] WebSocket broadcast failed for event=%s", job.id, event_type)
+
+
+def broadcast_queue_snapshot(user_id: int | str | None = None) -> None:
+    try:
+        channel_layer = get_channel_layer()
+        if not channel_layer:
+            return
+        async_to_sync(channel_layer.group_send)(
+            "queue_operators",
+            {"type": "queue_refresh"},
+        )
+        if user_id:
+            async_to_sync(channel_layer.group_send)(
+                f"queue_user_{user_id}",
+                {"type": "queue_refresh"},
+            )
+    except Exception:
+        logger.exception("WebSocket queue snapshot broadcast failed")
+
+
+def _broadcast(job: AnalysisJob, event_type: str, message: str = "") -> None:
+    broadcast_job_event(job, event_type, message)
 
 
 def _check_image_sharpness(img: Image.Image) -> float:
@@ -181,20 +215,15 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
 
 
 @shared_task(bind=True, max_retries=2)
-def process_lab_report_job(self, job_id: str) -> None:
+def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
     logger.info(
-        "[job=%s] Starting process_lab_report_job (USE_SQLITE=%s, USE_LOCAL_STORAGE=%s)",
+        "[job=%s] Starting process_lab_report_job (ai_only=%s, USE_SQLITE=%s, USE_LOCAL_STORAGE=%s)",
         job_id,
+        ai_only,
         getattr(settings, "USE_SQLITE", False),
         getattr(settings, "USE_LOCAL_STORAGE", False),
     )
     job = AnalysisJob.objects.get(id=job_id)
-    job.status = AnalysisJob.Status.PROCESSING
-    job.stage = "ocr"
-    job.progress = 10
-    job.error_message = ""
-    job.save()
-    _broadcast(job, "job:snapshot")
 
     try:
         active_config = LlmPromptConfig.objects.filter(is_active=True).order_by("-updated_at").first()
@@ -204,65 +233,87 @@ def process_lab_report_job(self, job_id: str) -> None:
             bool(active_config),
             active_config.ocr_engine if active_config else "default",
         )
-        extracted_pages: list[str] = []
-        pages_meta = list(job.pages_meta or [])
-        total = len(job.image_keys)
 
-        for idx, key in enumerate(job.image_keys, start=1):
-            job.current_page = idx
-            job.progress = int(10 + ((idx - 1) / max(1, total)) * 20)
-            job.save(update_fields=["current_page", "progress", "updated_at"])
-            _broadcast(job, "ocr:page_started", f"صفحه {idx} از {total} — در حال استخراج متن...")
+        if ai_only and (job.ocr_text or "").strip():
+            combined_ocr = job.ocr_text.strip()
+            job.status = AnalysisJob.Status.PROCESSING
+            job.stage = "ai_validating"
+            job.progress = 60
+            job.error_message = ""
+            job.save(update_fields=["status", "stage", "progress", "error_message", "updated_at"])
+            _broadcast(job, "ai:step", "اعتبارسنجی داده‌ها و تطبیق محدوده مرجع...")
+        else:
+            job.status = AnalysisJob.Status.PROCESSING
+            job.stage = "ocr"
+            job.progress = 10
+            job.error_message = ""
+            job.save()
+            _broadcast(job, "job:snapshot")
 
-            logger.info("[job=%s] Page %d/%d downloading key=%s", job_id, idx, total, key)
-            raw_bytes = download_report_image(key)
-            img = Image.open(io.BytesIO(raw_bytes))
-            sharpness = _check_image_sharpness(img)
-            logger.info("[job=%s] Page %d/%d image=%dx%d sharpness=%.2f", job_id, idx, total, img.width, img.height, sharpness)
+            extracted_pages: list[str] = []
+            pages_meta = list(job.pages_meta or [])
+            total = len(job.image_keys)
 
-            if sharpness < 8.0:
-                logger.warning("[job=%s] Page %d/%d skipped (blurry, sharpness=%.2f < 8.0)", job_id, idx, total, sharpness)
+            for idx, key in enumerate(job.image_keys, start=1):
+                job.current_page = idx
+                job.progress = int(10 + ((idx - 1) / max(1, total)) * 20)
+                job.save(update_fields=["current_page", "progress", "updated_at"])
+                _broadcast(job, "ocr:page_started", f"صفحه {idx} از {total} — در حال استخراج متن...")
+
+                logger.info("[job=%s] Page %d/%d downloading key=%s", job_id, idx, total, key)
+                raw_bytes = download_report_image(key)
+                img = Image.open(io.BytesIO(raw_bytes))
+                sharpness = _check_image_sharpness(img)
+                logger.info("[job=%s] Page %d/%d image=%dx%d sharpness=%.2f", job_id, idx, total, img.width, img.height, sharpness)
+
+                skip_blurry = active_config.skip_blurry_pages if active_config else True
+                if skip_blurry and sharpness < 8.0:
+                    logger.warning("[job=%s] Page %d/%d skipped (blurry, sharpness=%.2f < 8.0)", job_id, idx, total, sharpness)
+                    if idx - 1 < len(pages_meta):
+                        pages_meta[idx - 1]["status"] = "skipped"
+                        pages_meta[idx - 1]["skipReasonFa"] = "تصویر تار یا غیرقابل خواندن است."
+                    job.pages_meta = pages_meta
+                    job.save(update_fields=["pages_meta", "updated_at"])
+                    _broadcast(job, "ocr:page_skipped", "تصویر تار است و نادیده گرفته شد.")
+                    continue
+
+                text = _extract_ocr_with_engine(raw_bytes, active_config)
+                logger.info("[job=%s] Page %d/%d OCR extracted chars=%d", job_id, idx, total, len(text))
+                if len(text) < 25:
+                    logger.warning("[job=%s] Page %d/%d skipped (too few chars=%d < 25)", job_id, idx, total, len(text))
+                    if idx - 1 < len(pages_meta):
+                        pages_meta[idx - 1]["status"] = "skipped"
+                        pages_meta[idx - 1]["skipReasonFa"] = "متن آزمایش معتبری در تصویر یافت نشد."
+                    job.pages_meta = pages_meta
+                    job.save(update_fields=["pages_meta", "updated_at"])
+                    _broadcast(job, "ocr:page_skipped", "صفحه غیرآزمایشگاهی نادیده گرفته شد.")
+                    continue
+
+                extracted_pages.append(f"--- صفحه {idx} ---\n{text}")
                 if idx - 1 < len(pages_meta):
-                    pages_meta[idx - 1]["status"] = "skipped"
-                    pages_meta[idx - 1]["skipReasonFa"] = "تصویر تار یا غیرقابل خواندن است."
+                    pages_meta[idx - 1]["status"] = "extracted"
+                    pages_meta[idx - 1]["ocrText"] = text
                 job.pages_meta = pages_meta
-                job.save(update_fields=["pages_meta", "updated_at"])
-                _broadcast(job, "ocr:page_skipped", "تصویر تار است و نادیده گرفته شد.")
-                continue
+                job.progress = int(10 + (idx / max(1, total)) * 20)
+                job.save(update_fields=["pages_meta", "progress", "updated_at"])
+                _broadcast(job, "ocr:page_completed")
 
-            text = _extract_ocr_with_engine(raw_bytes, active_config)
-            logger.info("[job=%s] Page %d/%d OCR extracted chars=%d", job_id, idx, total, len(text))
-            if len(text) < 25:
-                logger.warning("[job=%s] Page %d/%d skipped (too few chars=%d < 25)", job_id, idx, total, len(text))
-                if idx - 1 < len(pages_meta):
-                    pages_meta[idx - 1]["status"] = "skipped"
-                    pages_meta[idx - 1]["skipReasonFa"] = "متن آزمایش معتبری در تصویر یافت نشد."
-                job.pages_meta = pages_meta
-                job.save(update_fields=["pages_meta", "updated_at"])
-                _broadcast(job, "ocr:page_skipped", "صفحه غیرآزمایشگاهی نادیده گرفته شد.")
-                continue
+            if not extracted_pages:
+                raise ValueError("هیچ صفحه معتبر آزمایشگاهی برای تحلیل یافت نشد.")
 
-            extracted_pages.append(f"--- صفحه {idx} ---\n{text}")
-            if idx - 1 < len(pages_meta):
-                pages_meta[idx - 1]["status"] = "extracted"
-            job.pages_meta = pages_meta
-            job.progress = int(10 + (idx / max(1, total)) * 20)
-            job.save(update_fields=["pages_meta", "progress", "updated_at"])
-            _broadcast(job, "ocr:page_completed")
-
-        if not extracted_pages:
-            raise ValueError("هیچ صفحه معتبر آزمایشگاهی برای تحلیل یافت نشد.")
-
-        combined_ocr = "\n\n".join(extracted_pages)
-        job.ocr_text = combined_ocr
-        job.stage = "ai_validating"
-        job.progress = 60
-        job.save(update_fields=["ocr_text", "stage", "progress", "updated_at"])
-        _broadcast(job, "ai:step", "اعتبارسنجی داده‌ها و تطبیق محدوده مرجع...")
+            combined_ocr = "\n\n".join(extracted_pages)
+            job.ocr_text = combined_ocr
+            job.stage = "ai_validating"
+            job.progress = 60
+            job.save(update_fields=["ocr_text", "stage", "progress", "updated_at"])
+            _broadcast(job, "ai:step", "اعتبارسنجی داده‌ها و تطبیق محدوده مرجع...")
 
         base_url = (active_config.base_url if active_config and active_config.base_url else settings.LLM_BASE_URL)
         model_name = (active_config.model_name if active_config and active_config.model_name else settings.LLM_MODEL)
         temperature = active_config.temperature if active_config else 0.2
+        env_var = (active_config.api_key_env_var if active_config and active_config.api_key_env_var else "LLM_API_KEY")
+        api_key = os.getenv(env_var, "").strip() or settings.LLM_API_KEY
+        timeout_sec = active_config.timeout_seconds if active_config else 90
         is_trisomy = job.category == AnalysisJob.Category.TRISOMY_PREGNANCY
         if is_trisomy:
             prompt_template = (
@@ -284,11 +335,11 @@ def process_lab_report_job(self, job_id: str) -> None:
             job_id,
             base_url,
             model_name,
-            bool(settings.LLM_API_KEY),
+            bool(api_key),
             is_trisomy,
             len(combined_ocr),
         )
-        client = OpenAI(base_url=base_url, api_key=settings.LLM_API_KEY)
+        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_sec)
         job.stage = "ai_insights"
         job.progress = 85
         job.save(update_fields=["stage", "progress", "updated_at"])

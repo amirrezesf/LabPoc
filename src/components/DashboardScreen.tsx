@@ -33,6 +33,7 @@ import {
 } from '../utils/formatters';
 
 interface DashboardScreenProps {
+  isOperator?: boolean;
   jobs: AnalysisJob[];
   loading: boolean;
   selectedCategory: TestCategory | 'all';
@@ -45,6 +46,7 @@ interface DashboardScreenProps {
 }
 
 export function DashboardScreen({
+  isOperator = false,
   jobs,
   loading,
   selectedCategory,
@@ -345,6 +347,14 @@ export function DashboardScreen({
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{formatShamsiDate(job.created_at)}</span>
+                        {isOperator && job.owner_name && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-slate-700">
+                              {job.owner_name}
+                            </span>
+                          </>
+                        )}
                       </div>
 
                       {/* Focal Point 2: Single-line test type */}

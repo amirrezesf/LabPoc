@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SegmentedControl } from 'glisse';
+import { AuthImage } from './AuthImage';
 import { GlassCard } from './GlassCard';
 import {
   AlertTriangle,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AnalysisJob } from '../types/lab';
+import { apiFetch } from '../utils/apiClient';
 import { toPersianDigits } from '../utils/formatters';
 
 interface OcrReviewScreenProps {
@@ -187,7 +189,7 @@ export function OcrReviewScreen({
   const handleSaveDraft = async () => {
     setSavingDraft(true);
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/ocr/`, {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/ocr/`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildEditPayload()),
@@ -216,7 +218,7 @@ export function OcrReviewScreen({
 
     setSubmitting(true);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/jobs/${encodeURIComponent(job.id)}/confirm-ocr/`,
         {
           method: 'POST',
@@ -367,7 +369,7 @@ export function OcrReviewScreen({
 
             {activePage && (
               <div className="lab-glass-well mt-3 flex-1 overflow-auto rounded-xl p-2 max-h-[540px]">
-                <img
+                <AuthImage
                   src={activePage.url}
                   alt={`تصویر صفحه ${toPersianDigits(activePage.pageNumber)}`}
                   className={`mx-auto rounded-lg object-contain transition-all ${
@@ -421,7 +423,7 @@ export function OcrReviewScreen({
                   rows={18}
                   spellCheck={false}
                   placeholder="متن استخراج‌شده این صفحه خالی است؛ در صورت نیاز می‌توانید متن یا مقادیر را اینجا وارد کنید..."
-                  className="w-full resize-y bg-transparent p-2 font-mono text-xs leading-relaxed text-slate-800 outline-none"
+                  className="w-full resize-y bg-transparent p-2 text-xs leading-relaxed text-slate-800 outline-none"
                 />
               ) : (
                 <textarea
@@ -432,7 +434,7 @@ export function OcrReviewScreen({
                   rows={18}
                   spellCheck={false}
                   placeholder="متن آزمایش را بررسی یا ویرایش کنید..."
-                  className="w-full resize-y bg-transparent p-2 font-mono text-xs leading-relaxed text-slate-800 outline-none"
+                  className="w-full resize-y bg-transparent p-2 text-xs leading-relaxed text-slate-800 outline-none"
                 />
               )}
             </div>

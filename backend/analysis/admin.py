@@ -1,6 +1,43 @@
 from django.contrib import admin
 
-from .models import AnalysisJob, AuditEvent, LlmPromptConfig
+from .models import (
+    AnalysisJob,
+    AuditEvent,
+    LlmPromptConfig,
+    PaymentRecord,
+    UserProfile,
+)
+
+
+@admin.register(UserProfile)
+class UserProfileAdmin(admin.ModelAdmin):
+    list_display = (
+        "user",
+        "full_name",
+        "role",
+        "active_plan",
+        "analysis_credits",
+        "unlimited_until",
+        "is_primary_operator",
+    )
+    list_filter = ("role", "active_plan", "is_primary_operator")
+    search_fields = ("user__username", "full_name", "phone")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(PaymentRecord)
+class PaymentRecordAdmin(admin.ModelAdmin):
+    list_display = (
+        "reference_code",
+        "user",
+        "plan_title_fa",
+        "amount_toman",
+        "payment_method",
+        "created_at",
+    )
+    list_filter = ("payment_method", "plan_id")
+    search_fields = ("reference_code", "user__username", "plan_title_fa")
+    readonly_fields = ("id", "created_at")
 
 
 @admin.register(LlmPromptConfig)
@@ -65,9 +102,18 @@ class LlmPromptConfigAdmin(admin.ModelAdmin):
 
 @admin.register(AnalysisJob)
 class AnalysisJobAdmin(admin.ModelAdmin):
-    list_display = ("title", "category", "status", "stage", "progress", "created_at")
-    list_filter = ("status", "category")
-    search_fields = ("title", "ocr_text")
+    list_display = (
+        "title",
+        "user",
+        "category",
+        "billing_mode",
+        "status",
+        "stage",
+        "progress",
+        "created_at",
+    )
+    list_filter = ("status", "category", "billing_mode")
+    search_fields = ("title", "ocr_text", "user__username")
     readonly_fields = ("id", "created_at", "updated_at")
 
 
