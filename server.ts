@@ -64,7 +64,8 @@ import {
   type UserRole,
 } from './src/types/lab.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+const CLI_PORT = process.argv[2] ? Number(process.argv[2]) : NaN;
+const PORT = Number.isFinite(CLI_PORT) ? CLI_PORT : (Number(process.env.PORT) || 3000);
 const RESOLVED_UPLOADS_DIR = path.resolve(UPLOADS_DIR);
 const DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || '')
   .trim()
@@ -1185,7 +1186,7 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '127.0.0.1', () => {
     const active = getLlmSettings();
     console.log(`LabPoc server listening on http://0.0.0.0:${PORT}`);
     console.info('[LabPoc:Startup] Config ->', {
