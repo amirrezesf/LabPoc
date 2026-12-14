@@ -167,6 +167,7 @@ export interface AuthStatusResponse {
   operatorConfigured: boolean;
   operatorEnvActive: boolean;
   needsOperatorBootstrap: boolean;
+  defaultOperatorUsername?: string;
 }
 
 export interface AuthSessionResponse {

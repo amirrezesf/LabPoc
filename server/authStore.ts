@@ -175,6 +175,10 @@ function getSigningSecret(): string {
   return envSecret || RUNTIME_SESSION_SECRET;
 }
 
+function getEnvOperatorUsername(): string {
+  return (process.env.OPERATOR_USERNAME || '').trim().toLowerCase() || 'root';
+}
+
 function getEnvOperatorPasscode(): string {
   return (process.env.OPERATOR_PASSCODE || '').trim();
 }
@@ -215,6 +219,7 @@ export function getAuthStatus(): AuthStatusResponse {
     operatorConfigured: operatorEnvActive || hasStoredOperator,
     operatorEnvActive,
     needsOperatorBootstrap: !operatorEnvActive && !hasStoredOperator,
+    defaultOperatorUsername: getEnvOperatorUsername(),
   };
 }
 
@@ -336,7 +341,7 @@ export function bootstrapOperator(input: {
     };
   }
 
-  const username = normalizeUsername(input.username || 'operator');
+  const username = normalizeUsername(input.username || getEnvOperatorUsername());
   const fullName = input.fullName.trim();
   const password = input.password;
 
@@ -461,6 +466,7 @@ export function loginUser(input: {
   const username = normalizeUsername(input.username);
   const password = input.password || '';
   const envPasscode = getEnvOperatorPasscode();
+  const envOperatorUsername = getEnvOperatorUsername();
   const users = readUsers();
 
   if (!username || !password) {
@@ -487,7 +493,12 @@ export function loginUser(input: {
 
     // Primary env-controlled operator or matching OPERATOR_PASSCODE
     const matchesEnv = timingSafeStringMatch(password, envPasscode);
-    if (existing && !existing.isPrimaryOperator && existing.username !== 'operator') {
+    if (
+      existing &&
+      !existing.isPrimaryOperator &&
+      existing.username !== envOperatorUsername &&
+      existing.username !== 'operator'
+    ) {
       // Secondary operator created inside app: allow either their password or env passcode
       const matchesOwn = verifyScryptPassword(
         password,
@@ -521,7 +532,10 @@ export function loginUser(input: {
     const created: StoredUserRecord = {
       id: crypto.randomUUID(),
       username,
-      fullName: username === 'operator' ? 'اپراتور کلینیک' : username,
+      fullName:
+        username === envOperatorUsername || username === 'operator'
+          ? 'اپراتور کلینیک'
+          : username,
       role: 'operator',
       passwordSalt: salt,
       passwordHash: hash,

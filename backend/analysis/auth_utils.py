@@ -86,6 +86,10 @@ def _signing_secret() -> bytes:
     return secret.encode("utf-8")
 
 
+def get_env_operator_username() -> str:
+    return os.getenv("OPERATOR_USERNAME", "").strip().lower() or "root"
+
+
 def get_env_operator_passcode() -> str:
     return os.getenv("OPERATOR_PASSCODE", "").strip()
 
@@ -296,7 +300,7 @@ def verify_cookie_csrf(request) -> bool:
         return False
 
 
-def get_auth_status_payload() -> dict[str, bool]:
+def get_auth_status_payload() -> dict[str, Any]:
     env_active = bool(get_env_operator_passcode())
     has_operator = (
         UserProfile.objects.filter(role=UserProfile.Role.OPERATOR).exists()
@@ -306,6 +310,7 @@ def get_auth_status_payload() -> dict[str, bool]:
         "operatorConfigured": env_active or has_operator,
         "operatorEnvActive": env_active,
         "needsOperatorBootstrap": (not env_active) and (not has_operator),
+        "defaultOperatorUsername": get_env_operator_username(),
     }
 
 

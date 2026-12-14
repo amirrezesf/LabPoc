@@ -57,9 +57,12 @@ export function AuthScreen({
     'login'
   );
 
+  const defaultOperatorUsername = authStatus.defaultOperatorUsername || 'root';
+
   const [username, setUsername] = useState(() =>
-    getInitialPortal() === 'operator' && authStatus.needsOperatorBootstrap
-      ? 'operator'
+    getInitialPortal() === 'operator' &&
+    (authStatus.needsOperatorBootstrap || authStatus.operatorEnvActive)
+      ? authStatus.defaultOperatorUsername || 'root'
       : ''
   );
   const [fullName, setFullName] = useState('');
@@ -81,9 +84,16 @@ export function AuthScreen({
     setRolePortal(next);
     setErrorMsg(null);
     setPassword('');
-    if (next === 'operator' && authStatus.needsOperatorBootstrap && !username) {
-      setUsername('operator');
-    } else if (next === 'patient' && username === 'operator') {
+    if (
+      next === 'operator' &&
+      (authStatus.needsOperatorBootstrap || authStatus.operatorEnvActive) &&
+      !username
+    ) {
+      setUsername(defaultOperatorUsername);
+    } else if (
+      next === 'patient' &&
+      (username === defaultOperatorUsername || username === 'operator')
+    ) {
       setUsername('');
     }
   };
@@ -274,7 +284,7 @@ export function AuthScreen({
                 <span>
                   ورود اپراتور کلینیک با نام کاربری{' '}
                   <span dir="ltr" className="font-bold">
-                    operator
+                    {defaultOperatorUsername}
                   </span>{' '}
                   و گذرواژه تنظیم‌شده در محیط سرور فعال است.
                 </span>
@@ -334,7 +344,9 @@ export function AuthScreen({
                     onValueChange={setUsername}
                     icon={<User className="h-4 w-4" aria-hidden="true" />}
                     placeholder={
-                      rolePortal === 'operator' ? 'operator' : 'maryam.rezaei'
+                      rolePortal === 'operator'
+                        ? defaultOperatorUsername
+                        : 'maryam.rezaei'
                     }
                   />
                 </div>

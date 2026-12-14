@@ -42,6 +42,7 @@ from .auth_utils import (
     ensure_user_profile,
     get_auth_status_payload,
     get_env_operator_passcode,
+    get_env_operator_username,
     get_user_role,
     serialize_payment,
     set_auth_cookies,
@@ -116,7 +117,9 @@ def auth_bootstrap_operator(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    username = _normalize_username(request.data.get("username") or "operator")
+    username = _normalize_username(
+        request.data.get("username") or get_env_operator_username()
+    )
     full_name = str(request.data.get("fullName") or "").strip()
     password = str(request.data.get("password") or "")
 
@@ -248,6 +251,7 @@ def auth_login(request):
         )
 
     env_passcode = get_env_operator_passcode()
+    env_operator_username = get_env_operator_username()
     existing = User.objects.select_related("profile").filter(username=username, is_active=True).first()
     existing_role = get_user_role(existing) if existing else None
 
@@ -265,8 +269,8 @@ def auth_login(request):
 
         matches_env = timing_safe_string_match(password, env_passcode)
         if existing:
-            profile = ensure_user_profile(existing)
-            if not profile.is_primary_operator and existing.username != "operator":
+            ensure_user_profile(existing)
+            if existing.username not in (env_operator_username, "operator"):
                 if not existing.check_password(password) and not matches_env:
                     return Response(
                         {"error": "نام کاربری یا رمز عبور اپراتور نادرست است."},
@@ -315,7 +319,11 @@ def auth_login(request):
                 password=secrets.token_urlsafe(24),
                 is_staff=True,
             )
-            full_name = "اپراتور کلینیک" if username == "operator" else username
+            full_name = (
+                "اپراتور کلینیک"
+                if username in (env_operator_username, "operator")
+                else username
+            )
             UserProfile.objects.create(
                 user=created,
                 role=UserProfile.Role.OPERATOR,
