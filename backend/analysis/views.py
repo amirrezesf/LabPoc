@@ -155,6 +155,7 @@ def auth_bootstrap_operator(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])
 @permission_classes([permissions.AllowAny])
 def auth_register(request):
     username = _normalize_username(request.data.get("username"))
@@ -204,6 +205,7 @@ def auth_register(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])
 @permission_classes([permissions.AllowAny])
 def auth_login(request):
     username = _normalize_username(request.data.get("username"))
