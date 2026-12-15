@@ -643,8 +643,52 @@ async function startServer() {
           }
         }
       });
+
+      ws.on('error', (err) => {
+        clearTimeout(authTimer);
+        console.error('[LabPoc:WS] Client socket error ->', err.message);
+      });
     }
   );
+
+  function safeWsCloseCode(code?: number): number {
+    if (
+      typeof code === 'number' &&
+      ((code >= 1000 &&
+        code <= 1014 &&
+        code !== 1004 &&
+        code !== 1005 &&
+        code !== 1006) ||
+        (code >= 3000 && code <= 4999))
+    ) {
+      return code;
+    }
+    return 1000;
+  }
+
+  function safeCloseWebSocket(
+    ws: WebSocket,
+    code?: number,
+    reason?: string
+  ): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.close(safeWsCloseCode(code), reason);
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    } else if (ws.readyState === WebSocket.CONNECTING) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   server.on('upgrade', (req, socket, head) => {
     try {
@@ -696,22 +740,21 @@ async function startServer() {
           });
 
           upstreamWs.on('close', (code) => {
-            if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-              clientWs.close(code >= 1000 && code <= 4999 ? code : 1000);
-            }
+            safeCloseWebSocket(clientWs, code);
           });
 
           upstreamWs.on('error', (err) => {
             console.error('[LabPoc:DjangoProxy] WS error ->', err.message);
-            if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
-              clientWs.close(1011, 'Upstream WebSocket error');
-            }
+            safeCloseWebSocket(clientWs, 1011, 'Upstream WebSocket error');
           });
 
           clientWs.on('close', (code) => {
-            if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
-              upstreamWs.close(code >= 1000 && code <= 4999 ? code : 1000);
-            }
+            safeCloseWebSocket(upstreamWs, code);
+          });
+
+          clientWs.on('error', (err) => {
+            console.error('[LabPoc:DjangoProxy] Client WS error ->', err.message);
+            safeCloseWebSocket(upstreamWs, 1011, 'Client WebSocket error');
           });
         });
         return;
