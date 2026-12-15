@@ -239,7 +239,7 @@ export type OcrEngineMode =
   | 'paddle_easy_ocr'
   | 'vision_llm';
 
-export type LocalOcrBackend = 'paddleocr' | 'easyocr';
+export type LocalOcrBackend = 'granite_docling_v2_500m';
 export type AzureDocModelId = 'prebuilt-layout' | 'prebuilt-read';
 export type AzureDocOutputFormat = 'markdown' | 'text';
 export type GoogleVisionFeatureType = 'DOCUMENT_TEXT_DETECTION' | 'TEXT_DETECTION';

@@ -27,7 +27,6 @@ import type {
   GoogleVisionFeatureType,
   LlmProviderMode,
   LlmSettings,
-  LocalOcrBackend,
   OcrEngineMode,
   ServerEnvStatus,
   SettingsResponse,
@@ -110,10 +109,10 @@ const OCR_ENGINE_PRESETS: Array<{
   },
   {
     mode: 'paddle_easy_ocr',
-    title: 'PaddleOCR / EasyOCR',
-    subtitle: 'سرویس محلی (Self-Hosted)',
+    title: 'Granite Docling V2 (500M)',
+    subtitle: 'سرویس محلی (Self-Hosted · Markdown)',
     description:
-      'استخراج متن روی سرور اختصاصی خودتان بدون ارسال تصاویر به سرویس‌های ابری.',
+      'تبدیل مستقیم تصویر برگه آزمایش به Markdown ساختاریافته با مدل granite_docling_v2_500m روی سرور اختصاصی.',
   },
   {
     mode: 'vision_llm',
@@ -881,34 +880,18 @@ export function AdminSettingsScreen() {
 
             {settings.ocrEngine === 'paddle_easy_ocr' && (
               <div className="mt-5 space-y-5">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex flex-col gap-3 rounded-xl border border-slate-900/10 bg-white/45 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
                     <div className="text-xs font-bold text-slate-900">
-                      انتخاب هسته OCR محلی
+                      مدل فعال: <span dir="ltr" className="font-mono text-teal-800">granite_docling_v2_500m</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-500">
-                      سرویس FastAPI پایتون شامل هر دو موتور PaddleOCR و EasyOCR است.
+                      سرویس FastAPI پایتون با خروجی Markdown ساختاریافته برای جداول و مقادیر آزمایشگاهی.
                     </p>
                   </div>
-                  <div dir="ltr" className="shrink-0">
-                    <SegmentedControl
-                      aria-label="هسته OCR محلی"
-                      value={settings.localOcrEngine}
-                      onValueChange={(v) =>
-                        updateField('localOcrEngine', v as LocalOcrBackend)
-                      }
-                      style={
-                        {
-                          '--lg-tab-width': '114px',
-                          '--lg-tab-height': '32px',
-                        } as React.CSSProperties
-                      }
-                      items={[
-                        { value: 'easyocr', label: 'EasyOCR' },
-                        { value: 'paddleocr', label: 'PaddleOCR' },
-                      ]}
-                    />
-                  </div>
+                  <span className="shrink-0 self-start rounded-lg bg-teal-700/10 px-2.5 py-1 text-[11px] font-semibold text-teal-800 sm:self-auto" dir="ltr">
+                    Docling VLM · Markdown
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -925,25 +908,6 @@ export function AdminSettingsScreen() {
                         value={settings.localOcrUrl}
                         onValueChange={(v) => updateField('localOcrUrl', v)}
                         placeholder="http://localhost:8866/ocr"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="local-ocr-langs"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      زبان‌ها (Languages)
-                    </label>
-                    <div className="mt-1.5" dir="ltr">
-                      <Input
-                        id="local-ocr-langs"
-                        value={settings.localOcrLanguages}
-                        onValueChange={(v) =>
-                          updateField('localOcrLanguages', v)
-                        }
-                        placeholder="fa,en"
                       />
                     </div>
                   </div>
@@ -975,7 +939,7 @@ export function AdminSettingsScreen() {
                         استفاده از GPU (CUDA)
                       </div>
                       <p className="text-[11px] text-slate-500">
-                        در صورت نصب کارت گرافیک روی سرور OCR فعال کنید.
+                        در صورت وجود کارت گرافیک NVIDIA روی سرور OCR از CUDA استفاده می‌شود (در غیر این صورت CPU).
                       </p>
                     </div>
                     <Switch
@@ -983,42 +947,6 @@ export function AdminSettingsScreen() {
                       checked={settings.localOcrUseGpu}
                       onCheckedChange={(checked) =>
                         updateField('localOcrUseGpu', checked)
-                      }
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-4 py-3">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-900">
-                        تشخیص جدول (PP-Structure)
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        استخراج ساختار جدول در حالت PaddleOCR
-                      </p>
-                    </div>
-                    <Switch
-                      aria-label="تشخیص جدول PP-Structure"
-                      checked={settings.localOcrUseTableStructure}
-                      onCheckedChange={(checked) =>
-                        updateField('localOcrUseTableStructure', checked)
-                      }
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-4 pt-3">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-900">
-                        مرتب‌سازی سطر و ستون بر اساس مختصات
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        تبدیل کادرهای متن به ردیف‌های مرتب آزمایشگاهی
-                      </p>
-                    </div>
-                    <Switch
-                      aria-label="مرتب‌سازی سطرها در OCR محلی"
-                      checked={settings.localOcrReconstructLines}
-                      onCheckedChange={(checked) =>
-                        updateField('localOcrReconstructLines', checked)
                       }
                     />
                   </div>

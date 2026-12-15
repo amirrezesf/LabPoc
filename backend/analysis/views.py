@@ -692,7 +692,7 @@ def _serialize_settings(cfg: LlmPromptConfig) -> dict:
         "googleVisionLanguageHints": cfg.google_vision_language_hints,
         "googleVisionReconstructLines": cfg.google_vision_reconstruct_lines,
         "googleVisionKeyEnvVar": cfg.google_vision_key_env_var,
-        "localOcrEngine": cfg.local_ocr_engine,
+        "localOcrEngine": "granite_docling_v2_500m",
         "localOcrUrl": cfg.local_ocr_url,
         "localOcrLanguages": cfg.local_ocr_languages,
         "localOcrUseTableStructure": cfg.local_ocr_use_table_structure,
@@ -803,8 +803,8 @@ def settings_config(request):
             "Google Vision",
         )
 
-        if patch.get("localOcrEngine") in ("paddleocr", "easyocr"):
-            cfg.local_ocr_engine = patch["localOcrEngine"]
+        if patch.get("localOcrEngine") in ("granite_docling_v2_500m", "paddleocr", "easyocr"):
+            cfg.local_ocr_engine = "granite_docling_v2_500m"
         local_url = (
             str(patch.get("localOcrUrl")).strip()
             if isinstance(patch.get("localOcrUrl"), str)
@@ -812,7 +812,7 @@ def settings_config(request):
         )
         if not local_url or not _is_valid_http_url(local_url):
             raise ValueError(
-                "آدرس سرویس PaddleOCR / EasyOCR باید معتبر باشد و با http:// یا https:// شروع شود."
+                "آدرس سرویس Granite Docling V2 (OCR محلی) باید معتبر باشد و با http:// یا https:// شروع شود."
             )
         cfg.local_ocr_url = local_url
         if isinstance(patch.get("localOcrLanguages"), str) and patch["localOcrLanguages"].strip():
@@ -1060,39 +1060,36 @@ def settings_test_ocr(request):
             local_url = str(merged.get("localOcrUrl") or "").strip()
             if not local_url or not _is_valid_http_url(local_url):
                 raise RuntimeError("آدرس سرویس OCR محلی معتبر نیست.")
+            health_url = re.sub(r"/ocr/?$", "/health", local_url, flags=re.IGNORECASE)
             key_env = str(merged.get("localOcrKeyEnvVar") or "LOCAL_OCR_API_KEY").strip()
             api_key = os.getenv(key_env, "").strip()
-            headers = {"Content-Type": "application/json"}
+            headers = {}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            probe_b64 = _generate_probe_png_base64()
-            payload = {
-                "image_base64": probe_b64,
-                "engine": merged.get("localOcrEngine") or "paddleocr",
-                "languages": [
-                    x.strip()
-                    for x in str(merged.get("localOcrLanguages") or "fa,en").split(",")
-                    if x.strip()
-                ],
-                "use_table_structure": bool(merged.get("localOcrUseTableStructure", True)),
-                "reconstruct_lines": bool(merged.get("localOcrReconstructLines", True)),
-            }
             req = urllib.request.Request(
-                local_url,
-                data=json.dumps(payload).encode("utf-8"),
+                health_url,
                 headers=headers,
-                method="POST",
+                method="GET",
             )
-            with open_url(req, timeout=20):
-                pass
+            with open_url(req, timeout=12) as resp:
+                raw_health = resp.read().decode("utf-8", errors="replace")
+            try:
+                health_info = json.loads(raw_health)
+            except Exception:
+                health_info = {}
+            engines = health_info.get("engines") if isinstance(health_info, dict) else None
+            if isinstance(engines, dict) and engines.get("granite_docling_v2_500m") is False:
+                raise RuntimeError(
+                    "سرویس محلی در دسترس است اما موتور granite_docling_v2_500m در آن نصب نشده است."
+                )
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(
                 {
                     "ok": True,
                     "ocrEngine": engine,
                     "latencyMs": latency_ms,
-                    "detail": str(merged.get("localOcrEngine") or "paddleocr"),
-                    "message": f"سرویس {merged.get('localOcrEngine', 'OCR')} با موفقیت پاسخ داد ({latency_ms}ms).",
+                    "detail": "granite_docling_v2_500m (markdown)",
+                    "message": f"اتصال به سرویس Granite Docling V2 (500M) برقرار شد ({latency_ms}ms).",
                 }
             )
 

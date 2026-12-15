@@ -331,7 +331,7 @@ class LlmPromptConfig(models.Model):
     class OcrEngine(models.TextChoices):
         AZURE_DOC_INTEL = "azure_doc_intel", "Azure Document Intelligence"
         GOOGLE_VISION = "google_vision", "Google Cloud Vision"
-        PADDLE_EASY_OCR = "paddle_easy_ocr", "PaddleOCR / EasyOCR (Self-Hosted)"
+        PADDLE_EASY_OCR = "paddle_easy_ocr", "Granite Docling V2 500M (Self-Hosted)"
         VISION_LLM = "vision_llm", "Vision LLM"
 
     name = models.CharField(max_length=100, default="default", unique=True)
@@ -360,12 +360,12 @@ class LlmPromptConfig(models.Model):
     google_vision_key_env_var = models.CharField(
         max_length=64, default="GOOGLE_CLOUD_VISION_API_KEY"
     )
-    local_ocr_engine = models.CharField(max_length=32, default="paddleocr")
+    local_ocr_engine = models.CharField(max_length=32, default="granite_docling_v2_500m")
     local_ocr_url = models.URLField(blank=True, default="http://ocr-service:8866/ocr")
     local_ocr_languages = models.CharField(max_length=64, default="fa,en")
     local_ocr_use_table_structure = models.BooleanField(default=True)
     local_ocr_reconstruct_lines = models.BooleanField(default=True)
-    local_ocr_use_gpu = models.BooleanField(default=False)
+    local_ocr_use_gpu = models.BooleanField(default=True)
     local_ocr_key_env_var = models.CharField(max_length=64, default="LOCAL_OCR_API_KEY")
     provider = models.CharField(
         max_length=32,

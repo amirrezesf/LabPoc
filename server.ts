@@ -1496,7 +1496,7 @@ async function startServer() {
           });
           return;
         }
-        res.status(502).json({
+        res.json({
           ok: false,
           provider,
           model,
@@ -1504,14 +1504,29 @@ async function startServer() {
           message: `سرور مدل کد خطای ${probe.status} برگرداند.`,
         });
       } catch (err) {
-        res.status(502).json({
+        const cause =
+          err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object'
+            ? (err.cause as { code?: unknown; hostname?: unknown })
+            : null;
+        const code = typeof cause?.code === 'string' ? cause.code : undefined;
+        let msg = 'امکان برقراری ارتباط با آدرس سرور مدل وجود نداشت.';
+        if (err instanceof Error && err.name === 'AbortError') {
+          msg = 'زمان انتظار برای اتصال به سرور مدل به پایان رسید.';
+        } else if (code === 'ENOTFOUND') {
+          msg = `نام میزبان سرور مدل (${typeof cause?.hostname === 'string' ? cause.hostname : baseUrl}) پیدا نشد.`;
+        } else if (code === 'ECONNREFUSED') {
+          msg = `سرور مدل در آدرس ${baseUrl} در حال اجرا نیست (اتصال رد شد).`;
+        }
+        console.warn('[LabPoc:API] LLM connection test unreachable ->', {
+          provider,
+          baseUrl,
+          code: code || (err instanceof Error ? err.name : 'unknown'),
+        });
+        res.json({
           ok: false,
           provider,
           model,
-          message:
-            err instanceof Error && err.name === 'AbortError'
-              ? 'زمان انتظار برای اتصال به سرور مدل به پایان رسید.'
-              : 'امکان برقراری ارتباط با آدرس سرور مدل وجود نداشت.',
+          message: msg,
         });
       } finally {
         clearTimeout(timer);
@@ -1532,12 +1547,10 @@ async function startServer() {
       };
 
       const result = await testOcrConnection(merged);
-      if (result.ok) {
-        res.json(result);
-      } else {
-        console.error('[LabPoc:API] OCR test failed ->', result);
-        res.status(502).json(result);
+      if (!result.ok) {
+        console.warn('[LabPoc:API] OCR test unreachable/failed ->', result);
       }
+      res.json(result);
     }
   );
 
@@ -1611,7 +1624,11 @@ async function startServer() {
   // Mount Vite in dev or serve static dist in production
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server },
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -116,6 +116,19 @@ services:
       - "8866:8866"
     environment:
       LOCAL_OCR_API_KEY: ${LOCAL_OCR_API_KEY:-}
+      USE_HUB_KERNELS: "0"
+      HF_HOME: /app/.cache/huggingface
+      GRANITE_USE_FLASH_ATTN: ${GRANITE_USE_FLASH_ATTN:-0}
+    volumes:
+      - hf_cache:/app/.cache/huggingface
+    # Uncomment below to enable NVIDIA GPU acceleration inside Docker:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
 
   nginx:
     image: nginx:1.27-alpine
@@ -135,3 +148,4 @@ volumes:
   redis_data:
   minio_data:
   static_volume:
+  hf_cache:

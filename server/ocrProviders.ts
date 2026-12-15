@@ -17,7 +17,7 @@ export function getOcrEngineLabelFa(settings: LlmSettings): string {
     case 'google_vision':
       return 'Google Cloud Vision';
     case 'paddle_easy_ocr':
-      return settings.localOcrEngine === 'easyocr' ? 'EasyOCR' : 'PaddleOCR';
+      return 'Granite Docling V2 (500M)';
     default:
       return `Vision LLM (${settings.ocrModel})`;
   }
@@ -36,6 +36,84 @@ function stripJsonFences(raw: string): string {
 
 function getTimeoutMs(settings: LlmSettings): number {
   return Math.max(10, settings.timeoutSeconds || 90) * 1000;
+}
+
+function getErrorCauseFields(err: unknown): {
+  code?: string;
+  hostname?: string;
+} {
+  if (!err || typeof err !== 'object') return {};
+  const errObj = err as { code?: unknown; cause?: unknown };
+  const cause =
+    errObj.cause && typeof errObj.cause === 'object'
+      ? (errObj.cause as { code?: unknown; hostname?: unknown })
+      : null;
+  const code =
+    typeof cause?.code === 'string'
+      ? cause.code
+      : typeof errObj.code === 'string'
+        ? errObj.code
+        : undefined;
+  const hostname =
+    typeof cause?.hostname === 'string' ? cause.hostname : undefined;
+  return { code, hostname };
+}
+
+function formatOcrNetworkError(
+  err: unknown,
+  engineLabel: string,
+  targetUrl?: string
+): { message: string; detail?: string } {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return {
+      message: `زمان انتظار برای پاسخ سرویس ${engineLabel} به پایان رسید.`,
+      detail: targetUrl,
+    };
+  }
+
+  const { code, hostname } = getErrorCauseFields(err);
+  let resolvedHost = hostname;
+  if (!resolvedHost && targetUrl) {
+    try {
+      resolvedHost = new URL(targetUrl).hostname;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  if (code === 'ENOTFOUND') {
+    const isDockerAlias =
+      resolvedHost === 'ocr-service' || resolvedHost === 'host.docker.internal';
+    return {
+      message: isDockerAlias
+        ? `نام میزبان «${resolvedHost}» فقط داخل شبکه Docker Compose قابل دسترس است. در اجرای مستقل از http://localhost:8866/ocr یا موتور Vision LLM استفاده کنید.`
+        : `نام میزبان «${resolvedHost || targetUrl || engineLabel}» در شبکه پیدا نشد (خطای DNS).`,
+      detail: targetUrl || resolvedHost,
+    };
+  }
+
+  if (code === 'ECONNREFUSED') {
+    return {
+      message: `سرویس ${engineLabel} در آدرس تنظیم‌شده در حال اجرا نیست (اتصال رد شد).`,
+      detail: targetUrl,
+    };
+  }
+
+  if (code === 'ETIMEDOUT' || code === 'EHOSTUNREACH' || code === 'ECONNRESET') {
+    return {
+      message: `امکان برقراری ارتباط شبکه‌ای با ${engineLabel} وجود نداشت (${code}).`,
+      detail: targetUrl,
+    };
+  }
+
+  const rawMsg = err instanceof Error ? err.message : '';
+  return {
+    message:
+      rawMsg && rawMsg !== 'fetch failed'
+        ? `امکان برقراری ارتباط با موتور OCR وجود نداشت: ${rawMsg}`
+        : `امکان برقراری ارتباط با سرویس ${engineLabel} وجود نداشت.`,
+    detail: targetUrl,
+  };
 }
 
 /* ============================================================================
@@ -570,7 +648,7 @@ async function extractWithGoogleVision(
 }
 
 /* ============================================================================
- * 3. PaddleOCR / EasyOCR (Self-Hosted Microservice)
+ * 3. Granite Docling V2 500M (Self-Hosted Microservice)
  * ============================================================================ */
 
 interface LocalOcrLine {
@@ -586,7 +664,7 @@ async function extractWithLocalOcr(
 ): Promise<OcrPageOutput> {
   const serviceUrl = (settings.localOcrUrl || '').trim();
   if (!serviceUrl) {
-    throw new Error('آدرس سرویس PaddleOCR / EasyOCR در تنظیمات وارد نشده است.');
+    throw new Error('آدرس سرویس Granite Docling V2 (OCR محلی) در تنظیمات وارد نشده است.');
   }
 
   const headers: Record<string, string> = {
@@ -609,28 +687,37 @@ async function extractWithLocalOcr(
   try {
     console.info('[LabPoc:OCR:Local] Sending page ->', {
       serviceUrl,
-      engine: settings.localOcrEngine || 'paddleocr',
-      languages: languages.length > 0 ? languages : ['fa', 'en'],
-      useTableStructure: settings.localOcrUseTableStructure,
-      reconstructLines: settings.localOcrReconstructLines,
+      engine: 'granite_docling_v2_500m',
+      outputFormat: 'markdown',
       useGpu: settings.localOcrUseGpu,
       hasToken: Boolean(token),
       bytes: imageBuffer.length,
     });
-    const res = await fetch(serviceUrl, {
-      method: 'POST',
-      signal: controller.signal,
-      headers,
-      body: JSON.stringify({
-        image_base64: imageBuffer.toString('base64'),
-        mime_type: mimeType || 'image/jpeg',
-        engine: settings.localOcrEngine || 'paddleocr',
-        languages: languages.length > 0 ? languages : ['fa', 'en'],
-        use_table_structure: settings.localOcrUseTableStructure,
-        reconstruct_lines: settings.localOcrReconstructLines,
-        use_gpu: settings.localOcrUseGpu,
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(serviceUrl, {
+        method: 'POST',
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          image_base64: imageBuffer.toString('base64'),
+          mime_type: mimeType || 'image/jpeg',
+          engine: 'granite_docling_v2_500m',
+          languages: languages.length > 0 ? languages : ['fa', 'en'],
+          use_table_structure: settings.localOcrUseTableStructure,
+          reconstruct_lines: settings.localOcrReconstructLines,
+          use_gpu: settings.localOcrUseGpu,
+          output_format: 'markdown',
+        }),
+      });
+    } catch (fetchErr) {
+      const formatted = formatOcrNetworkError(
+        fetchErr,
+        'Granite Docling V2 (OCR محلی)',
+        serviceUrl
+      );
+      throw new Error(formatted.message);
+    }
 
     if (!res.ok) {
       const errBody = await res.text();
@@ -899,6 +986,8 @@ export async function testOcrConnection(
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
+  const engineLabel = getOcrEngineLabelFa(settings);
+  let targetUrl = '';
   console.info('[LabPoc:OCR:Test] Probing OCR connection ->', { ocrEngine });
 
   try {
@@ -921,6 +1010,7 @@ export async function testOcrConnection(
         };
       }
       const modelUrl = buildAzureModelInfoUrl(settings);
+      targetUrl = modelUrl;
       const probe = await fetch(modelUrl, {
         method: 'GET',
         signal: controller.signal,
@@ -938,7 +1028,7 @@ export async function testOcrConnection(
         };
       }
       const errBody = await probe.text().catch(() => '');
-      console.error('[LabPoc:OCR:Test] Azure failed ->', probe.status, modelUrl, errBody.slice(0, 300));
+      console.warn('[LabPoc:OCR:Test] Azure probe returned non-OK ->', probe.status, modelUrl, errBody.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -961,6 +1051,7 @@ export async function testOcrConnection(
       const endpoint =
         (settings.googleVisionEndpoint || '').trim() ||
         'https://vision.googleapis.com/v1/images:annotate';
+      targetUrl = endpoint;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
@@ -995,7 +1086,7 @@ export async function testOcrConnection(
         };
       }
       const errText = await probe.text();
-      console.error('[LabPoc:OCR:Test] Google Vision failed ->', probe.status, endpoint, errText.slice(0, 300));
+      console.warn('[LabPoc:OCR:Test] Google Vision probe returned non-OK ->', probe.status, endpoint, errText.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -1010,10 +1101,11 @@ export async function testOcrConnection(
         return {
           ok: false,
           ocrEngine,
-          message: 'آدرس سرویس PaddleOCR / EasyOCR وارد نشده است.',
+          message: 'آدرس سرویس Granite Docling V2 (OCR محلی) وارد نشده است.',
         };
       }
       const healthUrl = rawUrl.replace(/\/ocr\/?$/i, '/health');
+      targetUrl = healthUrl;
       const headers: Record<string, string> = {};
       const keyEnv = settings.localOcrKeyEnvVar?.trim();
       const token = keyEnv ? process.env[keyEnv]?.trim() : undefined;
@@ -1028,21 +1120,24 @@ export async function testOcrConnection(
       });
       const latencyMs = Date.now() - started;
       if (probe.ok) {
-        let engineInfo: string = settings.localOcrEngine;
+        let engineInfo = 'granite_docling_v2_500m (markdown)';
         try {
           const info = (await probe.json()) as {
             engines?: Record<string, boolean>;
+            cuda?: { torch?: boolean; device_name?: string | null };
           };
-          if (info.engines && info.engines[settings.localOcrEngine] === false) {
-            console.error('[LabPoc:OCR:Test] Local OCR engine missing ->', { healthUrl, engines: info.engines });
+          if (info.engines && info.engines['granite_docling_v2_500m'] === false) {
+            console.warn('[LabPoc:OCR:Test] Local OCR engine missing ->', { healthUrl, engines: info.engines });
             return {
               ok: false,
               ocrEngine,
               latencyMs,
-              message: `سرویس محلی در دسترس است اما موتور ${settings.localOcrEngine} در آن نصب نشده است.`,
+              message: 'سرویس محلی در دسترس است اما موتور granite_docling_v2_500m در آن نصب نشده است.',
             };
           }
-          engineInfo = `${settings.localOcrEngine} (${settings.localOcrLanguages})`;
+          if (info.cuda?.device_name) {
+            engineInfo = `granite_docling_v2_500m (${info.cuda.device_name})`;
+          }
         } catch {
           // Non-JSON /health is acceptable
         }
@@ -1052,11 +1147,11 @@ export async function testOcrConnection(
           ocrEngine,
           detail: engineInfo,
           latencyMs,
-          message: `اتصال به سرویس OCR محلی (${engineInfo}) برقرار شد (${latencyMs}ms).`,
+          message: `اتصال به سرویس Granite Docling V2 (500M) برقرار شد (${latencyMs}ms).`,
         };
       }
       const errBody = await probe.text().catch(() => '');
-      console.error('[LabPoc:OCR:Test] Local OCR failed ->', probe.status, healthUrl, errBody.slice(0, 300));
+      console.warn('[LabPoc:OCR:Test] Local OCR probe returned non-OK ->', probe.status, healthUrl, errBody.slice(0, 300));
       return {
         ok: false,
         ocrEngine,
@@ -1078,6 +1173,7 @@ export async function testOcrConnection(
     const apiKey =
       process.env[envVar] || process.env.LLM_API_KEY || 'not-needed';
     const modelsUrl = buildOpenAiEndpoint(baseUrl, '/models');
+    targetUrl = modelsUrl;
     const probe = await fetch(modelsUrl, {
       method: 'GET',
       signal: controller.signal,
@@ -1095,7 +1191,7 @@ export async function testOcrConnection(
       };
     }
     const errBody = await probe.text().catch(() => '');
-    console.error('[LabPoc:OCR:Test] Vision LLM failed ->', probe.status, modelsUrl, errBody.slice(0, 300));
+    console.warn('[LabPoc:OCR:Test] Vision LLM probe returned non-OK ->', probe.status, modelsUrl, errBody.slice(0, 300));
     return {
       ok: false,
       ocrEngine,
@@ -1103,16 +1199,19 @@ export async function testOcrConnection(
       message: `سرور مدل Vision LLM کد خطای ${probe.status} برگرداند.`,
     };
   } catch (err) {
-    console.error('[LabPoc:OCR:Test] Exception during OCR probe ->', { ocrEngine, err });
+    const formatted = formatOcrNetworkError(err, engineLabel, targetUrl || undefined);
+    const { code } = getErrorCauseFields(err);
+    console.warn('[LabPoc:OCR:Test] OCR probe unreachable ->', {
+      ocrEngine,
+      targetUrl: targetUrl || undefined,
+      code: code || (err instanceof Error ? err.name : 'unknown'),
+      message: formatted.message,
+    });
     return {
       ok: false,
       ocrEngine,
-      message:
-        err instanceof Error && err.name === 'AbortError'
-          ? 'زمان انتظار برای تست اتصال موتور OCR به پایان رسید.'
-          : err instanceof Error
-            ? `امکان برقراری ارتباط با موتور OCR وجود نداشت: ${err.message}`
-            : 'امکان برقراری ارتباط با موتور OCR وجود نداشت.',
+      detail: formatted.detail,
+      message: formatted.message,
     };
   } finally {
     clearTimeout(timer);

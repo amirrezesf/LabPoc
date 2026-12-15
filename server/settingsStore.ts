@@ -245,8 +245,11 @@ function sanitizeLocalOcrBackend(
   v: unknown,
   fallback: LocalOcrBackend
 ): LocalOcrBackend {
-  if (v === 'paddleocr' || v === 'easyocr') {
+  if (v === 'granite_docling_v2_500m') {
     return v;
+  }
+  if (v === 'paddleocr' || v === 'easyocr') {
+    return 'granite_docling_v2_500m';
   }
   return fallback;
 }
@@ -285,12 +288,12 @@ function buildDefaultSettings(): LlmSettings {
     googleVisionLanguageHints: 'fa, en',
     googleVisionReconstructLines: true,
     googleVisionKeyEnvVar: 'GOOGLE_CLOUD_VISION_API_KEY',
-    localOcrEngine: 'paddleocr',
+    localOcrEngine: 'granite_docling_v2_500m',
     localOcrUrl: (process.env.LOCAL_OCR_URL || 'http://localhost:8866/ocr').trim(),
     localOcrLanguages: 'fa,en',
     localOcrUseTableStructure: true,
     localOcrReconstructLines: true,
-    localOcrUseGpu: false,
+    localOcrUseGpu: true,
     localOcrKeyEnvVar: 'LOCAL_OCR_API_KEY',
 
     provider,
@@ -334,6 +337,37 @@ function sanitizeProvider(v: unknown, fallback: LlmProviderMode): LlmProviderMod
   return fallback;
 }
 
+function isRunningInDocker(): boolean {
+  try {
+    return fs.existsSync('/.dockerenv');
+  } catch {
+    return false;
+  }
+}
+
+function normalizeStandaloneDockerUrl(
+  rawUrl: unknown,
+  dockerDefaultPrefix: string,
+  fallbackUrl: string,
+  envOverride?: string
+): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return fallbackUrl;
+  }
+  const trimmed = rawUrl.trim();
+  if (!isRunningInDocker() && !envOverride?.trim()) {
+    try {
+      const parsedUrl = new URL(trimmed);
+      if (parsedUrl.hostname === dockerDefaultPrefix) {
+        return fallbackUrl;
+      }
+    } catch {
+      // keep trimmed if unparseable; validation handles it
+    }
+  }
+  return trimmed;
+}
+
 export function getLlmSettings(): LlmSettings {
   if (cachedSettings) return cachedSettings;
 
@@ -349,6 +383,23 @@ export function getLlmSettings(): LlmSettings {
     const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<LlmSettings>;
     const provider = sanitizeProvider(parsed.provider, defaults.provider);
+    const sanitizedLocalOcrEngine = sanitizeLocalOcrBackend(
+      parsed.localOcrEngine,
+      defaults.localOcrEngine
+    );
+    const normalizedLocalOcrUrl = normalizeStandaloneDockerUrl(
+      parsed.localOcrUrl,
+      'ocr-service',
+      defaults.localOcrUrl,
+      process.env.LOCAL_OCR_URL
+    );
+    const normalizedLlmBaseUrl = normalizeStandaloneDockerUrl(
+      parsed.llmBaseUrl,
+      'host.docker.internal',
+      defaults.llmBaseUrl,
+      process.env.LLM_BASE_URL
+    ).replace(/\/+$/, '');
+
     cachedSettings = {
       ...defaults,
       ...parsed,
@@ -400,14 +451,8 @@ export function getLlmSettings(): LlmSettings {
         parsed.googleVisionKeyEnvVar.trim()
           ? parsed.googleVisionKeyEnvVar.trim().toUpperCase()
           : defaults.googleVisionKeyEnvVar,
-      localOcrEngine: sanitizeLocalOcrBackend(
-        parsed.localOcrEngine,
-        defaults.localOcrEngine
-      ),
-      localOcrUrl:
-        typeof parsed.localOcrUrl === 'string' && parsed.localOcrUrl.trim()
-          ? parsed.localOcrUrl.trim()
-          : defaults.localOcrUrl,
+      localOcrEngine: sanitizedLocalOcrEngine,
+      localOcrUrl: normalizedLocalOcrUrl,
       localOcrLanguages:
         typeof parsed.localOcrLanguages === 'string' &&
         parsed.localOcrLanguages.trim()
@@ -432,10 +477,7 @@ export function getLlmSettings(): LlmSettings {
           : defaults.localOcrKeyEnvVar,
 
       provider,
-      llmBaseUrl:
-        typeof parsed.llmBaseUrl === 'string' && parsed.llmBaseUrl.trim()
-          ? parsed.llmBaseUrl.trim()
-          : defaults.llmBaseUrl,
+      llmBaseUrl: normalizedLlmBaseUrl,
       ocrModel:
         typeof parsed.ocrModel === 'string' && parsed.ocrModel.trim()
           ? parsed.ocrModel.trim()
@@ -455,6 +497,14 @@ export function getLlmSettings(): LlmSettings {
           ? parsed.trisomyPrompt
           : defaults.trisomyPrompt,
     };
+
+    const migratedLegacyFields =
+      parsed.localOcrEngine !== cachedSettings.localOcrEngine ||
+      parsed.localOcrUrl !== cachedSettings.localOcrUrl ||
+      parsed.llmBaseUrl !== cachedSettings.llmBaseUrl;
+    if (migratedLegacyFields) {
+      persistSettings(cachedSettings);
+    }
   } catch {
     cachedSettings = defaults;
     persistSettings(defaults);
@@ -507,7 +557,7 @@ export function updateLlmSettings(patch: Partial<LlmSettings>): LlmSettings {
 
   if (!localOcrUrl || !isValidHttpUrl(localOcrUrl)) {
     throw new Error(
-      'آدرس سرویس PaddleOCR / EasyOCR باید معتبر باشد و با http:// یا https:// شروع شود.'
+      'آدرس سرویس Granite Docling V2 (OCR محلی) باید معتبر باشد و با http:// یا https:// شروع شود.'
     );
   }
 

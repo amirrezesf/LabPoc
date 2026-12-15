@@ -1117,18 +1117,32 @@ def _extract_ocr_with_engine(
 
     if engine == LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR:
         url = (active_config.local_ocr_url if active_config else "") or os.getenv("LOCAL_OCR_URL", "http://ocr-service:8866/ocr")
-        local_engine = (active_config.local_ocr_engine if active_config else "paddleocr") or "paddleocr"
+        local_engine = "granite_docling_v2_500m"
         langs = [l.strip() for l in ((active_config.local_ocr_languages if active_config else "fa,en").split(",")) if l.strip()]
-        logger.info("Local OCR request -> url=%s engine=%s langs=%s", url, local_engine, langs)
+        use_gpu = bool(active_config.local_ocr_use_gpu if active_config else True)
+        key_env = (active_config.local_ocr_key_env_var if active_config else "") or "LOCAL_OCR_API_KEY"
+        token = os.getenv(key_env, "").strip()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        logger.info("Local OCR request -> url=%s engine=%s use_gpu=%s output_format=markdown", url, local_engine, use_gpu)
         req = urllib.request.Request(
             url,
-            data=json.dumps({"image_base64": b64, "engine": local_engine, "languages": langs, "use_table_structure": True, "reconstruct_lines": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            data=json.dumps({
+                "image_base64": b64,
+                "engine": local_engine,
+                "languages": langs,
+                "use_table_structure": True,
+                "reconstruct_lines": True,
+                "use_gpu": use_gpu,
+                "output_format": "markdown",
+            }).encode("utf-8"),
+            headers=headers,
             method="POST",
         )
-        data, _ = _urlopen_json(req, timeout=90, label="Local OCR Service")
-        text = str(data.get("extracted_text") or data.get("text") or "").strip()
-        return text, {"ocrMethod": f"local_{local_engine}", "url": url}
+        data, _ = _urlopen_json(req, timeout=120, label="Local OCR Service")
+        text = str(data.get("extracted_text") or data.get("markdown") or data.get("text") or "").strip()
+        return text, {"ocrMethod": local_engine, "outputFormat": "markdown", "url": url}
 
     # Default: VISION_LLM — call multimodal Vision LLM first; fall back to pytesseract if model is text-only
     try:
@@ -1158,8 +1172,7 @@ def _resolve_ocr_engine_label(active_config: LlmPromptConfig | None) -> str:
     if engine == LlmPromptConfig.OcrEngine.GOOGLE_VISION:
         return "Google Cloud Vision"
     if engine == LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR:
-        local_engine = (active_config.local_ocr_engine if active_config else "paddleocr") or "paddleocr"
-        return f"Local OCR ({local_engine})"
+        return "Granite Docling V2 (500M)"
     return "OCR هوشمند"
 
 
