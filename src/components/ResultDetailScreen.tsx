@@ -423,23 +423,32 @@ export function ResultDetailScreen({
     if (rawList.length > 0) {
       const mapped = rawList
         .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
-        .map((f) => ({
-          name: String(f.name ?? f.test_name ?? f.factor ?? f.parameter ?? ''),
-          value: String(f.value ?? f.result ?? f.measured_value ?? ''),
-          unit: f.unit ? String(f.unit) : f.units ? String(f.units) : '',
-          reference_range: String(
+        .map((f) => {
+          const valStr = String(f.value ?? f.result ?? f.measured_value ?? '');
+          const rawUnit = f.unit ? String(f.unit) : f.units ? String(f.units) : '';
+          const cleanUnit =
+            rawUnit && valStr.toLowerCase().includes(rawUnit.toLowerCase())
+              ? ''
+              : rawUnit;
+          const rawRef = String(
             f.reference_range ?? f.normal_range ?? f.ref_range ?? f.range ?? ''
-          ),
-          reference_min: typeof f.reference_min === 'number' ? f.reference_min : undefined,
-          reference_max: typeof f.reference_max === 'number' ? f.reference_max : undefined,
-          status: normalizeDisplayFactorStatus(f.status ?? f.flag ?? f.interpretation),
-          clinical_significance: f.clinical_significance
-            ? String(f.clinical_significance)
-            : undefined,
-          explanation_fa: String(
-            f.explanation_fa ?? f.explanation ?? f.description_fa ?? ''
-          ),
-        }))
+          ).replace(/MoM:\s*([0-9۰-۹.,]+\s*MoM)/gi, '$1');
+          return {
+            name: String(f.name ?? f.test_name ?? f.factor ?? f.parameter ?? ''),
+            value: valStr,
+            unit: cleanUnit,
+            reference_range: rawRef,
+            reference_min: typeof f.reference_min === 'number' ? f.reference_min : undefined,
+            reference_max: typeof f.reference_max === 'number' ? f.reference_max : undefined,
+            status: normalizeDisplayFactorStatus(f.status ?? f.flag ?? f.interpretation),
+            clinical_significance: f.clinical_significance
+              ? String(f.clinical_significance)
+              : undefined,
+            explanation_fa: String(
+              f.explanation_fa ?? f.explanation ?? f.description_fa ?? ''
+            ),
+          };
+        })
         .filter((f) => {
           if (!f.name && !f.value) return false;
           if (isTrisomy && prenatalSchemaKeys.has(f.name.trim().toLowerCase())) {
@@ -853,7 +862,15 @@ export function ResultDetailScreen({
                 خلاصه تحلیل هوشمند
               </h2>
               <p className="mt-2.5 text-base leading-relaxed text-slate-800">
-                {ai.summary_fa}
+                {trisomyVerdict &&
+                trisomyVerdict.status !== 'unclear' &&
+                (!ai.summary_fa || ai.summary_fa.includes('مشخص یا کامل نیست'))
+                  ? trisomyVerdict.status === 'positive'
+                    ? 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری پرخطر ارزیابی شده است. لطفاً با پزشک خود مشورت کنید.'
+                    : trisomyVerdict.status === 'intermediate'
+                      ? 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری در گروه خطر متوسط قرار دارد. برای بررسی و تصمیم‌گیری درباره پیگیری‌های لازم با پزشک خود مشورت کنید.'
+                      : 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است. این نتیجه جایگزین نظر پزشک نیست.'
+                  : ai.summary_fa}
               </p>
 
               {possibleReasons.length > 0 && (
@@ -1080,36 +1097,47 @@ export function ResultDetailScreen({
                             مارکرهای بیوشیمیایی گزارش‌شده
                           </h3>
                           <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
-                            {ai.trisomy_details.factors.biochemistry.map((bio, bIdx) => (
-                              <div
-                                key={`${bio.marker}-${bIdx}`}
-                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
-                              >
-                                <div>
-                                  <span dir="ltr" className="font-bold text-slate-900">
-                                    {bio.marker}
-                                  </span>
-                                  {bio.reference_range_raw && (
-                                    <span className="mr-2 text-[11px] text-slate-500">
-                                      مرجع: <span dir="ltr">{bio.reference_range_raw}</span>
+                            {ai.trisomy_details.factors.biochemistry.map((bio, bIdx) => {
+                              const rawValStr = String(bio.value_raw ?? bio.value ?? '').trim();
+                              const unitStr = bio.unit ? String(bio.unit).trim() : '';
+                              const showUnit =
+                                Boolean(unitStr) &&
+                                !rawValStr.toLowerCase().includes(unitStr.toLowerCase());
+                              const rawMomStr = String(bio.mom_raw ?? bio.mom ?? '').trim();
+                              const showMomSuffix =
+                                Boolean(rawMomStr) && !rawMomStr.toLowerCase().includes('mom');
+                              return (
+                                <div
+                                  key={`${bio.marker}-${bIdx}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                                >
+                                  <div>
+                                    <span dir="ltr" className="font-bold text-slate-900">
+                                      {bio.marker}
                                     </span>
-                                  )}
+                                    {bio.reference_range_raw && (
+                                      <span className="mr-2 text-[11px] text-slate-500">
+                                        مرجع: <span dir="ltr">{bio.reference_range_raw}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div dir="ltr" className="flex items-center gap-3 tabular-nums">
+                                    {rawValStr && (
+                                      <span className="font-semibold text-slate-800">
+                                        {rawValStr}
+                                        {showUnit ? ` ${unitStr}` : ''}
+                                      </span>
+                                    )}
+                                    {rawMomStr && (
+                                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                                        {rawMomStr}
+                                        {showMomSuffix ? ' MoM' : ''}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                                <div dir="ltr" className="flex items-center gap-3 tabular-nums">
-                                  {(bio.value_raw || bio.value !== null) && (
-                                    <span className="font-semibold text-slate-800">
-                                      {bio.value_raw ?? bio.value}
-                                      {bio.unit ? ` ${bio.unit}` : ''}
-                                    </span>
-                                  )}
-                                  {(bio.mom_raw || bio.mom !== null) && (
-                                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                                      {bio.mom_raw ?? bio.mom} MoM
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       )}

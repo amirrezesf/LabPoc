@@ -377,17 +377,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     const lowFetalFraction =
       typeof details.fetal_fraction_percent === 'number' &&
       details.fetal_fraction_percent < 4.0;
-    const applicableUnreadable = filterApplicableUnreadableFields(
-      details.unreadable_fields,
-      {
-        testType: job.ai_result?.test_type,
-        trisomyType: job.trisomy_type,
-        fetalFractionPercent: details.fetal_fraction_percent,
-        screeningMethod: details.screening_method,
-        resolvedConditions,
-      }
-    );
-    const hasUnreadable = applicableUnreadable.length > 0;
+    const anyRowInconclusive = mainRows.some((r) => Boolean(r.inconclusive));
 
     // Respect explicit top-level overall classification / final_result first
     const overallNorm = details.overall_screening_classification?.normalized;
@@ -402,18 +392,16 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     ) {
       status = 'intermediate';
     } else if (finalRes === 'negative' || overallNorm === 'low_risk') {
-      status = details.inconclusive || lowFetalFraction ? 'unclear' : 'negative';
+      status = anyRowInconclusive || lowFetalFraction ? 'unclear' : 'negative';
     } else if (
-      finalRes === 'not_specified' ||
-      details.inconclusive ||
-      allRows.length === 0 ||
-      unclearCount > 0 ||
-      hasUnreadable ||
-      lowFetalFraction
+      allRows.length > 0 &&
+      unclearCount === 0 &&
+      !anyRowInconclusive &&
+      !lowFetalFraction
     ) {
-      status = 'unclear';
-    } else {
       status = 'negative';
+    } else {
+      status = 'unclear';
     }
   } else {
     const factors = Array.isArray(job.ai_result?.factors)

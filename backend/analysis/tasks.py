@@ -697,26 +697,32 @@ def _normalize_ai_result(
                 else "not_specified"
             )
 
+        any_row_inconclusive = any(bool(r.get("inconclusive")) for r in main_results)
+        low_ff = fetal_frac is not None and fetal_frac < 4.0
+
         if overall_norm == "high_risk" or high_count > 0:
             final_result = "positive"
             score, rating_label = 2, "ضعیف"
         elif overall_norm == "intermediate_risk" or intermediate_count > 0:
             final_result = "intermediate_risk"
             score, rating_label = 6, "متوسط"
-        elif overall_norm == "low_risk" and not raw.get("inconclusive") and not (fetal_frac is not None and fetal_frac < 4.0):
+        elif overall_norm == "low_risk":
+            if any_row_inconclusive or low_ff:
+                final_result = "not_specified"
+                score, rating_label = 5, "متوسط"
+            else:
+                final_result = "negative"
+                score, rating_label = (9 if (notes or unreadable_fields) else 10), "عالی"
+        elif len(all_rows) > 0 and unclear_count == 0 and not any_row_inconclusive and not low_ff:
             final_result = "negative"
-            score, rating_label = (9 if notes else 10), "عالی"
-        elif unclear_count > 0 or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0) or raw.get("inconclusive"):
+            score, rating_label = (9 if (notes or unreadable_fields) else 10), "عالی"
+        else:
             final_result = "not_specified"
             score, rating_label = 5, "متوسط"
-        else:
-            final_result = "negative"
-            score, rating_label = (9 if notes else 10), "عالی"
 
-        top_inconclusive = (
-            bool(raw.get("inconclusive"))
-            or any(bool(r.get("inconclusive")) for r in main_results)
-            or (final_result == "not_specified" and len(all_rows) == 0)
+        top_inconclusive = any_row_inconclusive or (
+            final_result == "not_specified"
+            and (bool(raw.get("inconclusive")) or len(all_rows) == 0 or unclear_count > 0 or low_ff)
         )
 
         if final_result == "positive":
@@ -727,13 +733,13 @@ def _normalize_ai_result(
             )
         elif final_result == "intermediate_risk":
             hr_reasoning = "نتیجه غربالگری در گروه خطر متوسط (Intermediate) قرار دارد؛ مشاوره با پزشک توصیه می‌شود."
-        elif final_result == "not_specified" or top_inconclusive or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0):
+        elif final_result == "not_specified" or top_inconclusive or low_ff:
             hr_reasoning = (
                 "کسر جنینی (Fetal Fraction) پایین‌تر از ۴٪ گزارش شده و ممکن است نیازمند بررسی یا نمونه‌گیری مجدد باشد."
-                if (fetal_frac is not None and fetal_frac < 4.0)
+                if low_ff
                 else "بخشی از اطلاعات برگه نامشخص یا ناقص است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد."
             )
-        elif notes:
+        elif notes or unreadable_fields:
             hr_reasoning = "نتایج غربالگری کم‌خطر گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است."
         else:
             hr_reasoning = "بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است."
@@ -931,10 +937,13 @@ def _normalize_ai_result(
                 continue
             val_display = str(bio.get("value_raw") or (bio["value"] if bio.get("value") is not None else "")).strip()
             unit_str = str(bio.get("unit") or "").strip()
+            unit_in_val = bool(unit_str) and unit_str.lower() in val_display.lower()
+            clean_unit = ("" if unit_in_val else unit_str) if val_display else "MoM"
+            raw_mom = str(bio.get("mom_raw") or (bio["mom"] if bio.get("mom") is not None else "")).strip()
             mom_part = (
-                f"MoM: {bio['mom_raw']}"
-                if bio.get("mom_raw")
-                else (f"MoM: {bio['mom']}" if bio.get("mom") is not None else "")
+                (raw_mom if "mom" in raw_mom.lower() else f"{raw_mom} MoM")
+                if raw_mom
+                else ""
             )
             ref_part = " · ".join(
                 p for p in [mom_part, str(bio.get("reference_range_raw") or "").strip()] if p
@@ -943,14 +952,14 @@ def _normalize_ai_result(
                 norm_factors.append(
                     {
                         "name": marker_name,
-                        "value": val_display or str(bio.get("mom_raw") or bio.get("mom") or ""),
-                        "unit": unit_str if val_display else "MoM",
+                        "value": val_display or raw_mom,
+                        "unit": clean_unit,
                         "reference_range": ref_part or "مقدار بیوشیمیایی گزارش‌شده",
                         "status": "نرمال",
                         "clinical_significance": "normal",
                         "explanation_fa": (
                             f"مقدار {marker_name} مطابق برگه آزمایش"
-                            + (f" ({val_display}{(' ' + unit_str) if unit_str else ''})" if val_display else "")
+                            + (f" ({val_display}{(' ' + clean_unit) if clean_unit else ''})" if val_display else "")
                             + (f" با {mom_part}" if mom_part else "")
                             + " ثبت شده است."
                         ),

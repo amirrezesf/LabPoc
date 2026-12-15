@@ -1395,7 +1395,6 @@ function normalizeTrisomyResult(
   } else if (
     finalResult === 'not_specified' ||
     topInconclusive ||
-    unreadableFields.length > 0 ||
     lowFetalFraction
   ) {
     score = 5;
@@ -1403,7 +1402,7 @@ function normalizeTrisomyResult(
     reasoning = lowFetalFraction
       ? 'کسر جنینی (Fetal Fraction) پایین‌تر از ۴٪ گزارش شده و ممکن است نیازمند بررسی یا نمونه‌گیری مجدد باشد.'
       : 'بخشی از اطلاعات برگه نامشخص یا ناقص است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد.';
-  } else if (notes.length > 0) {
+  } else if (notes.length > 0 || unreadableFields.length > 0) {
     score = 9;
     label = 'عالی';
     reasoning =
@@ -1517,26 +1516,32 @@ function normalizeTrisomyResult(
   }
 
   for (const bio of biochemistry) {
-    const valDisplay =
+    const rawValDisplay =
       bio.value_raw || (bio.value !== null ? String(bio.value) : '');
-    const momPart = bio.mom_raw
-      ? `MoM: ${bio.mom_raw}`
-      : bio.mom !== null
-        ? `MoM: ${bio.mom}`
-        : '';
+    const unitStr = bio.unit || '';
+    const unitAlreadyInVal =
+      Boolean(unitStr) &&
+      rawValDisplay.toLowerCase().includes(unitStr.toLowerCase());
+    const cleanValUnit = rawValDisplay ? (unitAlreadyInVal ? '' : unitStr) : 'MoM';
+    const rawMom = bio.mom_raw || (bio.mom !== null ? String(bio.mom) : '');
+    const momPart = rawMom
+      ? rawMom.toLowerCase().includes('mom')
+        ? rawMom
+        : `${rawMom} MoM`
+      : '';
     const refPart = [momPart, bio.reference_range_raw || '']
       .filter(Boolean)
       .join(' · ');
-    if (valDisplay || momPart) {
+    if (rawValDisplay || momPart) {
       factors.push({
         name: bio.marker,
-        value: valDisplay || bio.mom_raw || String(bio.mom ?? ''),
-        unit: valDisplay ? bio.unit || '' : 'MoM',
+        value: rawValDisplay || rawMom,
+        unit: cleanValUnit,
         reference_range: refPart || 'مقدار بیوشیمیایی گزارش‌شده',
         status: 'نرمال',
         clinical_significance: 'normal',
         explanation_fa: `مقدار ${bio.marker} مطابق برگه آزمایش${
-          valDisplay ? ` (${valDisplay}${bio.unit ? ` ${bio.unit}` : ''})` : ''
+          rawValDisplay ? ` (${rawValDisplay}${cleanValUnit ? ` ${cleanValUnit}` : ''})` : ''
         }${momPart ? ` با ${momPart}` : ''} ثبت شده است.`,
       });
     }
