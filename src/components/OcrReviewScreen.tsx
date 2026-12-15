@@ -22,6 +22,7 @@ import { toPersianDigits } from '../utils/formatters';
 interface OcrReviewScreenProps {
   job: AnalysisJob;
   onConfirmed: (updatedJob: AnalysisJob) => void;
+  onDraftSaved?: (updatedJob: AnalysisJob) => void;
   onReextractOcr: (jobId: string) => void;
   onBackToDashboard: () => void;
 }
@@ -67,9 +68,17 @@ function buildCombinedFromPages(
     .join('\n\n');
 }
 
+function buildServerTextSignature(job: AnalysisJob): string {
+  const pagesPart = (job.pages || [])
+    .map((p) => `${p.pageNumber}:${p.status}:${p.ocrText ?? ''}`)
+    .join('|');
+  return `${job.id}::${job.ocr_text ?? ''}::${pagesPart}`;
+}
+
 export function OcrReviewScreen({
   job,
   onConfirmed,
+  onDraftSaved,
   onReextractOcr,
   onBackToDashboard,
 }: OcrReviewScreenProps) {
@@ -103,34 +112,42 @@ export function OcrReviewScreen({
     return buildCombinedFromPages(pageNumbers, pageTexts);
   });
 
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
+  const [lastJobId, setLastJobId] = useState(job.id);
+  const [lastServerSig, setLastServerSig] = useState(() => buildServerTextSignature(job));
   const [submitting, setSubmitting] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
 
-  // Sync if job refreshes from server
+  // Only sync from server when switching to a different job OR when server text actually changes while user has no unsaved edits
   useEffect(() => {
+    const sig = buildServerTextSignature(job);
+    const isDifferentJob = job.id !== lastJobId;
+    if (!isDifferentJob && (hasUnsavedEdits || sig === lastServerSig)) {
+      return;
+    }
+
+    const nums = job.pages.map((p) => p.pageNumber);
     const nextPages: Record<number, string> = {};
-    const parsedFallback = parsePagesFromCombinedText(
-      job.ocr_text || '',
-      job.pages.map((p) => p.pageNumber)
-    );
+    const parsedFallback = parsePagesFromCombinedText(job.ocr_text || '', nums);
     for (const p of job.pages) {
       nextPages[p.pageNumber] =
         p.ocrText?.trim() || parsedFallback[p.pageNumber] || '';
     }
     setPageTexts(nextPages);
     setCombinedText(
-      job.ocr_text?.trim() ||
-        buildCombinedFromPages(
-          job.pages.map((p) => p.pageNumber),
-          nextPages
-        )
+      job.ocr_text?.trim() || buildCombinedFromPages(nums, nextPages)
     );
     if (job.pages.length > 0) {
       setActivePageNum((prev) =>
         job.pages.some((p) => p.pageNumber === prev) ? prev : job.pages[0].pageNumber
       );
     }
-  }, [job.id, job.ocr_text, job.pages]);
+    setLastJobId(job.id);
+    setLastServerSig(sig);
+    if (isDifferentJob) {
+      setHasUnsavedEdits(false);
+    }
+  }, [job, lastJobId, lastServerSig, hasUnsavedEdits]);
 
   const activePage = useMemo(
     () =>
@@ -139,11 +156,10 @@ export function OcrReviewScreen({
   );
 
   const handlePageTextChange = (pageNum: number, value: string) => {
-    setPageTexts((prev) => {
-      const next = { ...prev, [pageNum]: value };
-      setCombinedText(buildCombinedFromPages(pageNumbers, next));
-      return next;
-    });
+    const next = { ...pageTexts, [pageNum]: value };
+    setPageTexts(next);
+    setCombinedText(buildCombinedFromPages(pageNumbers, next));
+    setHasUnsavedEdits(true);
   };
 
   const handleCombinedTextChange = (value: string) => {
@@ -151,6 +167,7 @@ export function OcrReviewScreen({
     if (hasPages) {
       setPageTexts(parsePagesFromCombinedText(value, pageNumbers));
     }
+    setHasUnsavedEdits(true);
   };
 
   const handleModeChange = (nextMode: ReviewMode) => {
@@ -167,24 +184,13 @@ export function OcrReviewScreen({
     return buildCombinedFromPages(pageNumbers, pageTexts).trim();
   }, [mode, hasPages, combinedText, pageNumbers, pageTexts]);
 
-  const buildEditPayload = () => {
-    if (mode === 'combined' || !hasPages) {
-      return {
-        pages: job.pages.map((p) => ({
-          pageNumber: p.pageNumber,
-          ocrText: pageTexts[p.pageNumber] ?? '',
-        })),
-        ocr_text: effectiveCombinedText,
-      };
-    }
-    return {
-      pages: job.pages.map((p) => ({
-        pageNumber: p.pageNumber,
-        ocrText: pageTexts[p.pageNumber] ?? '',
-      })),
-      ocr_text: effectiveCombinedText,
-    };
-  };
+  const buildEditPayload = () => ({
+    pages: job.pages.map((p) => ({
+      pageNumber: p.pageNumber,
+      ocrText: pageTexts[p.pageNumber] ?? '',
+    })),
+    ocr_text: effectiveCombinedText,
+  });
 
   const handleSaveDraft = async () => {
     setSavingDraft(true);
@@ -198,6 +204,11 @@ export function OcrReviewScreen({
       if (!res.ok) {
         throw new Error(data.error || 'خطا در ذخیره پیش‌نویس متن');
       }
+      if (data.job) {
+        setLastServerSig(buildServerTextSignature(data.job as AnalysisJob));
+        onDraftSaved?.(data.job as AnalysisJob);
+      }
+      setHasUnsavedEdits(false);
       toast.success('تغییرات متن OCR با موفقیت ذخیره شد.');
     } catch (err) {
       toast.error(

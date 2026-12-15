@@ -217,9 +217,10 @@ export default function App() {
     setLoadingJobs(false);
     setActiveJob((prev) => {
       if (!prev) return prev;
+      if (screen === 'ocr_review') return prev;
       return snapshotJobs.find((j) => j.id === prev.id) ?? prev;
     });
-  }, []);
+  }, [screen]);
 
   const handleQueueJobEvent = useCallback((updatedJob: AnalysisJob) => {
     setJobs((prev) => {
@@ -229,10 +230,12 @@ export default function App() {
       }
       return [updatedJob, ...prev];
     });
-    setActiveJob((prev) =>
-      prev && prev.id === updatedJob.id ? updatedJob : prev
-    );
-  }, []);
+    setActiveJob((prev) => {
+      if (!prev || prev.id !== updatedJob.id) return prev;
+      if (screen === 'ocr_review' && updatedJob.stage === 'ocr_review') return prev;
+      return updatedJob;
+    });
+  }, [screen]);
 
   useJobSocket(activeJobId, shouldListenJobSocket, authToken, handleWsJobUpdate);
   useQueueSocket(
@@ -583,6 +586,12 @@ export default function App() {
                         prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
                       );
                       setScreen('ai');
+                    }}
+                    onDraftSaved={(updatedJob) => {
+                      setActiveJob(updatedJob);
+                      setJobs((prev) =>
+                        prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                      );
                     }}
                     onReextractOcr={(id) => void handleRetryJob(id)}
                     onBackToDashboard={goDashboard}
