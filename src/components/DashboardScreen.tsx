@@ -158,8 +158,8 @@ export function DashboardScreen({
         <GlassCard className="w-full max-w-md overflow-hidden rounded-2xl p-6">
           {!imgError ? (
             <img
-              src="/src/assets/images/empty_lab_report_1795093181555.jpg"
-              alt="تصویر برگه آزمایش پزشکی"
+              src="/src/assets/images/lab_desk_minimalist_hero_1797354672224.jpg"
+              alt="تصویر میز آزمایشگاه و پرونده پزشکی"
               referrerPolicy="no-referrer"
               onError={() => setImgError(true)}
               className="mx-auto aspect-[4/3] w-full rounded-xl object-cover"
