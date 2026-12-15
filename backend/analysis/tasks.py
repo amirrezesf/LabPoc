@@ -16,7 +16,7 @@ from channels.layers import get_channel_layer
 from django.conf import settings
 from django.utils import timezone
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 import pytesseract
 
 from .log_store import record_system_log
@@ -243,9 +243,23 @@ def _normalize_factor_status(raw: Any) -> str:
     return "ناشناخت"
 
 
+def _looks_like_factor_dict(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    has_name = any(
+        item.get(k) not in (None, "")
+        for k in ("name", "test_name", "factor", "parameter", "title", "analyte", "label")
+    )
+    has_val = any(
+        item.get(k) is not None
+        for k in ("value", "result", "measured_value", "val", "score")
+    )
+    return has_name and has_val
+
+
 def _extract_raw_factors_list(raw: dict[str, Any]) -> list[dict[str, Any]]:
     containers: list[dict[str, Any]] = [raw]
-    for wrapper_key in ("result", "data", "analysis", "report", "lab_report"):
+    for wrapper_key in ("result", "data", "analysis", "report", "lab_report", "output"):
         nested = raw.get(wrapper_key)
         if isinstance(nested, dict):
             containers.append(nested)
@@ -257,17 +271,49 @@ def _extract_raw_factors_list(raw: dict[str, Any]) -> list[dict[str, Any]]:
         "parameters",
         "biomarkers",
         "results",
+        "lab_results",
         "test_results",
         "tests",
         "items",
         "analytes",
+        "findings",
+        "blood_tests",
+        "values",
+        "metrics",
     )
 
     for container in containers:
+        # Combine abnormal_factors + normal_factors if model split them
+        split_combined: list[dict[str, Any]] = []
+        for split_key in ("abnormal_factors", "normal_factors", "abnormal_results", "normal_results"):
+            part = container.get(split_key)
+            if isinstance(part, list):
+                split_combined.extend(item for item in part if isinstance(item, dict))
+        if split_combined:
+            return split_combined
+
+        # Grouped panels / categories / sections containing nested factor arrays
+        for group_key in ("panels", "categories", "sections", "groups", "panel_results"):
+            groups = container.get(group_key)
+            if isinstance(groups, list):
+                grouped_items: list[dict[str, Any]] = []
+                for grp in groups:
+                    if not isinstance(grp, dict):
+                        continue
+                    for ck in candidate_keys:
+                        sub = grp.get(ck)
+                        if isinstance(sub, list):
+                            grouped_items.extend(item for item in sub if isinstance(item, dict))
+                            break
+                if grouped_items:
+                    return grouped_items
+
         for key in candidate_keys:
             val = container.get(key)
             if isinstance(val, list) and len(val) > 0:
-                return [item for item in val if isinstance(item, dict)]
+                dict_items = [item for item in val if isinstance(item, dict)]
+                if dict_items:
+                    return dict_items
             if isinstance(val, dict) and len(val) > 0:
                 converted: list[dict[str, Any]] = []
                 for k, v in val.items():
@@ -279,7 +325,136 @@ def _extract_raw_factors_list(raw: dict[str, Any]) -> list[dict[str, Any]]:
                         converted.append({"name": str(k), "value": str(v)})
                 if converted:
                     return converted
+
+        # Fallback: scan any list-of-dicts in container whose entries look like lab factors
+        for _, v in container.items():
+            if isinstance(v, list) and len(v) > 0 and all(_looks_like_factor_dict(x) for x in v):
+                return list(v)
     return []
+
+
+_PERSIAN_ARABIC_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
+
+
+def _parse_factors_heuristically_from_ocr(ocr_text: str) -> list[dict[str, Any]]:
+    if not ocr_text or not ocr_text.strip():
+        return []
+
+    normalized_text = ocr_text.translate(_PERSIAN_ARABIC_DIGIT_MAP)
+    skip_name_re = re.compile(
+        r"^(?:page|صفحه|date|تاریخ|time|ساعت|patient|بیمار|name|نام|age|سن|sex|gender|جنس|"
+        r"doctor|physician|پزشک|lab|laboratory|آزمایشگاه|sample|نمونه|id|کد|tel|phone|address|"
+        r"test\s*name|result|unit|reference|normal\s*range|ref\.?\s*range|flag|status)$",
+        re.IGNORECASE,
+    )
+    range_re = re.compile(
+        r"(\d+(?:\.\d+)?)\s*(?:-|–|—|to|تا)\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    qual_re = re.compile(
+        r"\b(positive|negative|reactive|non[-\s]?reactive|trace|detected|not\s+detected|normal|abnormal)\b",
+        re.IGNORECASE,
+    )
+    row_num_re = re.compile(
+        r"^([A-Za-z][A-Za-z0-9\s\-/().,+%]{1,48}?)\s*[:|\t ]+\s*"
+        r"([<>]?\s*\d+(?:\.\d+)?)\s*(.*)$"
+    )
+
+    extracted: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for raw_line in normalized_text.splitlines():
+        line = re.sub(r"^\s*[-*|•]+\s*", "", raw_line).strip()
+        if not line or len(line) < 4 or line.startswith("---"):
+            continue
+        if "|" in line:
+            cells = [c.strip() for c in line.split("|") if c.strip()]
+            if len(cells) >= 2:
+                line = "   ".join(cells)
+
+        name = ""
+        value = ""
+        rest = ""
+
+        m_num = row_num_re.match(line)
+        if m_num:
+            name = m_num.group(1).strip(" :-|\t")
+            value = re.sub(r"\s+", "", m_num.group(2))
+            rest = m_num.group(3).strip()
+        else:
+            m_qual = qual_re.search(line)
+            if m_qual and m_qual.start() >= 2:
+                name = line[: m_qual.start()].strip(" :-|\t")
+                value = m_qual.group(1).strip()
+                rest = line[m_qual.end() :].strip()
+
+        if not name or not value:
+            continue
+        if skip_name_re.match(name) or len(name) < 2 or name.isdigit():
+            continue
+        if name.lower() in seen_names:
+            continue
+
+        ref_min: float | None = None
+        ref_max: float | None = None
+        ref_range = ""
+        unit = ""
+
+        m_range = range_re.search(rest)
+        if m_range:
+            ref_range = m_range.group(0).strip()
+            try:
+                r_lo = float(m_range.group(1))
+                r_hi = float(m_range.group(2))
+                if r_hi > r_lo:
+                    ref_min, ref_max = r_lo, r_hi
+            except ValueError:
+                pass
+            before_range = rest[: m_range.start()].strip(" :-()[]")
+            if before_range and len(before_range) <= 24:
+                unit = before_range
+        elif rest:
+            first_tok = rest.split()[0].strip(",;()")
+            if len(first_tok) <= 18 and not re.match(r"^\d", first_tok):
+                unit = first_tok
+
+        status = "ناشناخت"
+        lower_val = value.lower()
+        if lower_val in ("negative", "non-reactive", "non reactive", "not detected", "normal"):
+            status = "نرمال"
+        elif lower_val in ("positive", "reactive", "detected", "abnormal"):
+            status = "بالا"
+        elif ref_min is not None and ref_max is not None:
+            try:
+                num_v = float(value.lstrip("<>"))
+                if num_v < ref_min:
+                    status = "پایین"
+                elif num_v > ref_max:
+                    status = "بالا"
+                else:
+                    status = "نرمال"
+            except ValueError:
+                pass
+
+        item: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "unit": unit,
+            "reference_range": ref_range,
+            "status": status,
+            "explanation_fa": (
+                f"مقدار {name} برابر {value}{(' ' + unit) if unit else ''} ثبت شده است"
+                + (f" (محدوده مرجع: {ref_range})." if ref_range else ".")
+            ),
+        }
+        if ref_min is not None and ref_max is not None:
+            item["reference_min"] = ref_min
+            item["reference_max"] = ref_max
+
+        seen_names.add(name.lower())
+        extracted.append(item)
+
+    return extracted
 
 
 def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool) -> tuple[dict[str, Any], int]:
@@ -308,27 +483,38 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
     )
 
     if is_trisomy:
+        trisomy_container = (
+            raw.get("trisomy_details") if isinstance(raw.get("trisomy_details"), dict) else {}
+        )
+        raw_main = raw.get("main_results") if isinstance(raw.get("main_results"), list) else trisomy_container.get("main_results")
+        raw_add = raw.get("additional_results") if isinstance(raw.get("additional_results"), list) else trisomy_container.get("additional_results")
         main_results = [
-            r for r in (raw.get("main_results") or []) if isinstance(r, dict)
-        ] if isinstance(raw.get("main_results"), list) else []
+            r for r in (raw_main or []) if isinstance(r, dict)
+        ] if isinstance(raw_main, list) else []
         additional_results = [
-            r for r in (raw.get("additional_results") or []) if isinstance(r, dict)
-        ] if isinstance(raw.get("additional_results"), list) else []
+            r for r in (raw_add or []) if isinstance(r, dict)
+        ] if isinstance(raw_add, list) else []
+        raw_unreadable = raw.get("unreadable_fields") if isinstance(raw.get("unreadable_fields"), list) else trisomy_container.get("unreadable_fields")
         unreadable_fields = (
-            [str(x) for x in (raw.get("unreadable_fields") or []) if x]
-            if isinstance(raw.get("unreadable_fields"), list)
+            [str(x) for x in (raw_unreadable or []) if x]
+            if isinstance(raw_unreadable, list)
             else []
         )
+        raw_notes = raw.get("notes") if isinstance(raw.get("notes"), list) else trisomy_container.get("notes")
         notes = (
-            [str(x) for x in (raw.get("notes") or []) if x]
-            if isinstance(raw.get("notes"), list)
+            [str(x) for x in (raw_notes or []) if x]
+            if isinstance(raw_notes, list)
             else []
         )
         all_rows = main_results + additional_results
         high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
         intermediate_count = sum(1 for r in all_rows if r.get("risk_category") == "intermediate")
         unclear_count = sum(1 for r in all_rows if r.get("risk_category") == "unclear")
-        fetal_frac_raw = raw.get("fetal_fraction_percent")
+        fetal_frac_raw = (
+            raw.get("fetal_fraction_percent")
+            if raw.get("fetal_fraction_percent") is not None
+            else trisomy_container.get("fetal_fraction_percent")
+        )
         fetal_frac: float | None = None
         if isinstance(fetal_frac_raw, (int, float)):
             fetal_frac = float(fetal_frac_raw)
@@ -342,16 +528,14 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
         else:
             score, rating_label = 10, "عالی"
 
-        factors_raw = raw.get("factors")
+        factors_raw = _extract_raw_factors_list(raw)
         norm_factors: list[dict[str, Any]] = []
-        if isinstance(factors_raw, list):
+        if len(factors_raw) > 0:
             for f in factors_raw:
-                if not isinstance(f, dict):
-                    continue
                 norm_factors.append(
                     {
-                        "name": str(f.get("name") or ""),
-                        "value": str(f.get("value") if f.get("value") is not None else ""),
+                        "name": str(f.get("name") or f.get("test_name") or ""),
+                        "value": str(f.get("value") if f.get("value") is not None else f.get("result") or ""),
                         "unit": str(f.get("unit") or ""),
                         "reference_range": str(f.get("reference_range") or ""),
                         "status": _normalize_factor_status(f.get("status")),
@@ -660,16 +844,33 @@ def _make_openai_client(base_url: str, api_key: str, timeout_sec: int, force_dir
 
 
 def _run_pytesseract_ocr(raw_bytes: bytes) -> str:
-    logger.info("Running pytesseract OCR fallback (lang=fas+eng)")
-    img = Image.open(io.BytesIO(raw_bytes))
+    logger.info("Running pytesseract OCR fallback (preprocessed, lang=fas+eng)")
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
+    gray = ImageOps.autocontrast(img.convert("L"))
+    if gray.width < 1500:
+        scale = 2
+        gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
+
+    def _run_with_lang(lang_code: str) -> str:
+        # Try --psm 6 (uniform block/table) and default PSM; keep the richer extraction
+        candidates: list[str] = []
+        for cfg in ("--psm 6", ""):
+            try:
+                txt = pytesseract.image_to_string(gray, lang=lang_code, config=cfg).strip()
+                if txt:
+                    candidates.append(txt)
+            except Exception:
+                if cfg == "":
+                    raise
+        return max(candidates, key=len) if candidates else ""
+
     try:
-        return pytesseract.image_to_string(img, lang="fas+eng").strip()
+        return _run_with_lang("fas+eng")
     except Exception as tesseract_err:
-        # Try English-only traineddata if Persian pack (fas) is missing
         err_lower = str(tesseract_err).lower()
         if "fas" in err_lower or "failed loading language" in err_lower:
             logger.warning("Tesseract 'fas' language pack unavailable (%s); retrying with lang='eng'", tesseract_err)
-            return pytesseract.image_to_string(img, lang="eng").strip()
+            return _run_with_lang("eng")
         raise
 
 
@@ -733,20 +934,54 @@ def _extract_with_vision_llm(
     client, http_client = _make_openai_client(base_url, api_key, timeout_sec, bypass_proxy)
     try:
         def _invoke_vision(cli: OpenAI):
-            kwargs: dict[str, Any] = {
-                "model": ocr_model,
-                "temperature": 0.1,
-                "max_tokens": max_tokens,
-                "messages": vision_messages,
-                "response_format": {"type": "json_object"},
-            }
-            try:
-                return cli.chat.completions.create(**kwargs)
-            except APIStatusError as fmt_err:
-                if fmt_err.status_code in (400, 422) and "response_format" in str(fmt_err).lower():
-                    kwargs.pop("response_format", None)
+            cur_resp_fmt = True
+            cur_reasoning: str | None = "low"
+            cur_extra: dict[str, Any] | None = {"chat_template_kwargs": {"enable_thinking": False}}
+            for _ in range(6):
+                kwargs: dict[str, Any] = {
+                    "model": ocr_model,
+                    "temperature": 0.1,
+                    "max_tokens": max_tokens,
+                    "messages": vision_messages,
+                }
+                if cur_resp_fmt:
+                    kwargs["response_format"] = {"type": "json_object"}
+                if cur_reasoning is not None:
+                    kwargs["reasoning_effort"] = cur_reasoning
+                if cur_extra is not None:
+                    kwargs["extra_body"] = cur_extra
+                try:
                     return cli.chat.completions.create(**kwargs)
-                raise
+                except TypeError as type_err:
+                    err_s = str(type_err)
+                    if "reasoning_effort" in err_s and cur_reasoning is not None:
+                        cur_reasoning = None
+                        continue
+                    if "extra_body" in err_s and cur_extra is not None:
+                        cur_extra = None
+                        continue
+                    raise
+                except APIStatusError as fmt_err:
+                    if fmt_err.status_code not in (400, 422):
+                        raise
+                    err_lower = str(fmt_err).lower()
+                    if "response_format" in err_lower and cur_resp_fmt:
+                        cur_resp_fmt = False
+                        continue
+                    if (
+                        ("reasoning_effort" in err_lower or "chat_template_kwargs" in err_lower or "enable_thinking" in err_lower or "extra" in err_lower)
+                        and (cur_reasoning is not None or cur_extra is not None)
+                    ):
+                        cur_reasoning = None
+                        cur_extra = None
+                        continue
+                    raise
+            return cli.chat.completions.create(
+                model=ocr_model,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                messages=vision_messages,
+            )
 
         try:
             completion = _invoke_vision(client)
@@ -778,6 +1013,11 @@ def _extract_with_vision_llm(
                 or parsed.get("text")
                 or ""
             ).strip()
+            # If a text-only model ignored image_url and returned empty extractedText, trigger Tesseract fallback
+            if len(extracted_text) < 25 and not (is_lab is False and skip_reason):
+                raise ValueError(
+                    f"مدل بینایی ({ocr_model}) متن معتبری از تصویر استخراج نکرد ({len(extracted_text)} کاراکتر)."
+                )
             return extracted_text, {
                 "ocrMethod": "vision_llm",
                 "ocrModel": ocr_model,
@@ -1453,6 +1693,74 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                 except Exception:
                     pass
         normalized_result, score = _normalize_ai_result(result_json, job, is_trisomy)
+        recovery_method: str | None = None
+
+        # Second-pass focused factor recovery if primary LLM output missed the factors array
+        if len(normalized_result.get("factors") or []) == 0 and len(combined_ocr.strip()) >= 25:
+            if not is_trisomy:
+                recovery_client, recovery_http = _make_llm_client(bypass_proxy)
+                try:
+                    focused_messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "detailed thinking off\n/no_think\n"
+                                "Extract EVERY lab test factor with a result from the text into a JSON object.\n"
+                                'Return ONLY valid JSON: {"factors": [{"name": "string", "value": "string", '
+                                '"unit": "string", "reference_range": "string", '
+                                '"status": "normal|high|low|unknown", "explanation_fa": "یک جمله ساده فارسی"}]}.'
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"متن آزمایش:\n{combined_ocr}",
+                        },
+                    ]
+                    recovery_completion = _run_chat_completion(
+                        recovery_client,
+                        focused_messages,
+                        max_tokens=initial_max_tokens,
+                        use_response_format=True,
+                        disable_thinking=True,
+                    )
+                    rec_json, _, _ = _extract_completion_json(recovery_completion, job_id)
+                    if isinstance(rec_json, dict):
+                        rec_norm, _ = _normalize_ai_result(rec_json, job, False)
+                        if len(rec_norm.get("factors") or []) > 0:
+                            normalized_result["factors"] = rec_norm["factors"]
+                            recovery_method = "llm_second_pass"
+                            record_system_log(
+                                level="info",
+                                source="llm",
+                                job_id=str(job_id),
+                                message=f"بازیابی مرحله دوم {len(rec_norm['factors'])} فاکتور را استخراج کرد",
+                                details={"factorsCount": len(rec_norm["factors"])},
+                            )
+                except Exception as rec_err:
+                    logger.warning("[job=%s] Second-pass factor extraction failed: %s", job_id, rec_err)
+                finally:
+                    if recovery_http is not None:
+                        try:
+                            recovery_http.close()
+                        except Exception:
+                            pass
+
+            if len(normalized_result.get("factors") or []) == 0:
+                heuristic_factors = _parse_factors_heuristically_from_ocr(combined_ocr)
+                if heuristic_factors:
+                    normalized_result["factors"] = heuristic_factors
+                    recovery_method = "ocr_table_parser"
+                    record_system_log(
+                        level="warn",
+                        source="llm",
+                        job_id=str(job_id),
+                        message=f"مدل فاکتوری برنگرداند؛ {len(heuristic_factors)} فاکتور مستقیماً از جدول OCR استخراج شد",
+                        details={
+                            "factorsCount": len(heuristic_factors),
+                            "ocrChars": len(combined_ocr),
+                        },
+                    )
+
         factors_list = normalized_result.get("factors") or []
         factors_count = len(factors_list)
         abnormal_count = sum(
@@ -1490,7 +1798,12 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         AuditEvent.objects.create(
             job=job,
             event_type="job_completed",
-            detail={"score": score, "factors_count": factors_count, "abnormal_count": abnormal_count},
+            detail={
+                "score": score,
+                "factors_count": factors_count,
+                "abnormal_count": abnormal_count,
+                **({"recovery_method": recovery_method} if recovery_method else {}),
+            },
         )
         record_system_log(
             level="info",

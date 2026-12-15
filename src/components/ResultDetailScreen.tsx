@@ -299,23 +299,80 @@ export function ResultDetailScreen({
     let rawList: unknown[] = Array.isArray(ai?.factors) ? ai.factors : [];
 
     if (rawList.length === 0 && aiAny && typeof aiAny === 'object') {
+      const containers: Record<string, unknown>[] = [aiAny];
+      for (const wk of ['result', 'data', 'analysis', 'report', 'output']) {
+        const nested = aiAny[wk];
+        if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+          containers.push(nested as Record<string, unknown>);
+        }
+      }
       const candidateKeys = [
         'lab_factors',
         'test_factors',
         'parameters',
         'biomarkers',
         'results',
+        'lab_results',
         'test_results',
         'tests',
         'items',
         'analytes',
+        'findings',
+        'blood_tests',
+        'values',
+        'metrics',
       ];
-      for (const k of candidateKeys) {
-        const val = aiAny[k];
-        if (Array.isArray(val) && val.length > 0) {
-          rawList = val;
+      for (const container of containers) {
+        const splitCombined: unknown[] = [];
+        for (const sk of ['abnormal_factors', 'normal_factors', 'abnormal_results', 'normal_results']) {
+          const part = container[sk];
+          if (Array.isArray(part)) splitCombined.push(...part);
+        }
+        if (splitCombined.length > 0) {
+          rawList = splitCombined;
           break;
         }
+        for (const gk of ['panels', 'categories', 'sections', 'groups', 'panel_results']) {
+          const groups = container[gk];
+          if (Array.isArray(groups)) {
+            const grouped: unknown[] = [];
+            for (const grp of groups) {
+              if (!grp || typeof grp !== 'object') continue;
+              const gObj = grp as Record<string, unknown>;
+              for (const ck of ['factors', ...candidateKeys]) {
+                if (Array.isArray(gObj[ck])) {
+                  grouped.push(...(gObj[ck] as unknown[]));
+                  break;
+                }
+              }
+            }
+            if (grouped.length > 0) {
+              rawList = grouped;
+              break;
+            }
+          }
+        }
+        if (rawList.length > 0) break;
+
+        for (const k of candidateKeys) {
+          const val = container[k];
+          if (Array.isArray(val) && val.length > 0) {
+            rawList = val;
+            break;
+          }
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            const entries = Object.entries(val as Record<string, unknown>);
+            if (entries.length > 0) {
+              rawList = entries.map(([nameKey, entryVal]) =>
+                entryVal && typeof entryVal === 'object'
+                  ? { name: nameKey, ...(entryVal as Record<string, unknown>) }
+                  : { name: nameKey, value: String(entryVal ?? '') }
+              );
+              break;
+            }
+          }
+        }
+        if (rawList.length > 0) break;
       }
     }
 
@@ -837,30 +894,37 @@ export function ResultDetailScreen({
               <div className="mt-4 divide-y divide-slate-900/10">
                 {filteredFactors.length === 0 ? (
                   <div className="py-8 text-center">
-                    <p className="text-sm text-slate-500">
+                    <p className="text-sm text-slate-600">
                       {factors.length === 0
                         ? 'هیچ فاکتور قابل خواندنی از متن OCR این آزمایش استخراج نشده است.'
                         : 'موردی در این دسته‌بندی وجود ندارد.'}
                     </p>
                     {factors.length === 0 && (
-                      <div className="no-print mt-4 flex flex-wrap items-center justify-center gap-2.5">
-                        {onEditOcr && (
+                      <>
+                        <p className="mt-1.5 text-xs text-slate-500">
+                          {job.ocr_text?.trim()
+                            ? `متن استخراج‌شده OCR شامل ${toPersianDigits(job.ocr_text.trim().length)} کاراکتر است؛ کیفیت متن OCR را در بخش پایین یا جزئیات مدل را در صفحه لاگ‌ها بررسی کنید.`
+                            : 'متن OCR برای این آزمایش خالی است؛ لطفاً کیفیت تصویر یا تنظیمات موتور OCR را بررسی کنید.'}
+                        </p>
+                        <div className="no-print mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                          {onEditOcr && (
+                            <Button
+                              variant="glass"
+                              icon={<FileEdit className="h-3.5 w-3.5" />}
+                              onClick={() => onEditOcr(job)}
+                            >
+                              مشاهده/ویرایش متن OCR و تحلیل مجدد
+                            </Button>
+                          )}
                           <Button
                             variant="glass"
-                            icon={<FileEdit className="h-3.5 w-3.5" />}
-                            onClick={() => onEditOcr(job)}
+                            icon={<RotateCcw className="h-3.5 w-3.5" />}
+                            onClick={() => onRetry(job.id)}
                           >
-                            مشاهده/ویرایش متن OCR و تحلیل مجدد
+                            استخراج مجدد OCR و تحلیل
                           </Button>
-                        )}
-                        <Button
-                          variant="glass"
-                          icon={<RotateCcw className="h-3.5 w-3.5" />}
-                          onClick={() => onRetry(job.id)}
-                        >
-                          استخراج مجدد OCR و تحلیل
-                        </Button>
-                      </div>
+                        </div>
+                      </>
                     )}
                   </div>
                 ) : (

@@ -278,13 +278,48 @@ The lab's stated risk category is the only authority.
 
 ## Rules
 1. Extract only what is explicitly present in the OCR text. Never guess, infer, or fill in a value from general knowledge.
-2. If a value is missing, garbled, or ambiguous, set it to null and add the field name to "unreadable_fields". A wrong value is worse than a missing one.
-3. Copy risk categories exactly as written in "risk_category_raw", then normalize "risk_category" to one of: "low_risk", "high_risk", "unclear".
+2. If a value is actually printed on the sheet but is garbled or ambiguous, set it to null and add the field name to "unreadable_fields". A wrong value is worse than a missing one.
+3. Copy printed risk wording into "risk_category_raw" (or null if only a numeric ratio is printed), then normalize "risk_category" to one of: "low_risk", "high_risk", "intermediate", "unclear".
 4. Do not compute totals, averages, scores, or overall health ratings. Downstream code will compute those deterministically from your extracted data.
-5. If the OCR text does not look like a prenatal trisomy / cfDNA screening report, return {"is_cfdna_report": false} and nothing else.
-6. Record anything unusual in "notes" (twin pregnancy, vanished twin, low fetal fraction, repeat sampling, cut-off text).
+5. If the OCR text does not look like a prenatal trisomy / cfDNA / pregnancy screening report, return {"is_cfdna_report": false} and nothing else.
+6. Record anything unusual or supplementary in "notes" (biochemical markers like PAPP-A, Free β-hCG, NT/CRL, twin pregnancy, vanished twin, low fetal fraction, repeat sampling, cut-off text).
 7. Include Persian UI display fields ("test_type", "test_categories", "summary_fa", "possible_reasons", and per-item "explanation_fa") strictly restating the lab's printed risk categories.
-8. Output valid JSON only."""
+8. Output valid JSON only.
+
+## Output schema
+{
+  "is_cfdna_report": true,
+  "test_type": "عنوان نوع آزمایش غربالگری به فارسی",
+  "test_categories": ["لیست زیرمجموعه‌های شناسایی‌شده به فارسی"],
+  "fetal_fraction_percent": null,
+  "fetal_sex": null,
+  "main_results": [
+    {
+      "condition": "string",
+      "disease_name": "string or null",
+      "risk_category_raw": "string or null",
+      "risk_category": "low_risk | high_risk | intermediate | unclear",
+      "numeric_risk": "string or null",
+      "explanation_fa": "توضیح کوتاه فارسی صرفاً بر اساس نتیجه درج‌شده در برگه"
+    }
+  ],
+  "additional_results": [
+    {
+      "condition": "string",
+      "risk_category_raw": "string or null",
+      "risk_category": "low_risk | high_risk | intermediate | unclear",
+      "explanation_fa": "توضیح کوتاه فارسی یا null"
+    }
+  ],
+  "unreadable_fields": ["string"],
+  "notes": ["string"],
+  "summary_fa": "خلاصه ۲ تا ۳ جمله‌ای به فارسی",
+  "possible_reasons": [
+    "دلیل احتمالی ۱ به فارسی",
+    "دلیل احتمالی ۲",
+    "دلیل احتمالی ۳"
+  ]
+}"""
 
 
 class LlmPromptConfig(models.Model):

@@ -81,9 +81,9 @@ function normalizeFactorStatus(status: string): FactorStatus {
     return clean as FactorStatus;
   }
   const lower = clean.toLowerCase();
-  if (lower === 'normal') return 'نرمال';
-  if (lower === 'high') return 'بالا';
-  if (lower === 'low') return 'پایین';
+  if (lower === 'normal' || lower === 'within range' || lower === 'within_range' || lower === 'ok' || lower === 'n' || lower === 'negative') return 'نرمال';
+  if (lower === 'high' || lower === 'elevated' || lower === 'above' || lower === 'hi' || lower === 'h' || lower === '+') return 'بالا';
+  if (lower === 'low' || lower === 'reduced' || lower === 'below' || lower === 'lo' || lower === 'l' || lower === '-') return 'پایین';
   return 'ناشناخت';
 }
 
@@ -91,6 +91,12 @@ function stripJsonFences(raw: string): string {
   let trimmed = raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .trim();
+
+  const lower = trimmed.toLowerCase();
+  const orphanClose = lower.lastIndexOf('</think>');
+  if (orphanClose !== -1) {
+    trimmed = trimmed.slice(orphanClose + '</think>'.length).trim();
+  }
 
   // Extract fenced block even if preceded/followed by prose
   const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
@@ -330,7 +336,7 @@ interface ChatCompletionEnvelope {
   error?: { message?: string; code?: string; type?: string };
   choices?: Array<{
     finish_reason?: string | null;
-    message?: { content?: string };
+    message?: { content?: string; reasoning_content?: string; reasoning?: string };
     delta?: { content?: string };
   }>;
 }
@@ -385,8 +391,11 @@ function extractAssistantContentFromEnvelope(
     if (single.error?.message) {
       throw new Error(`خطای سرور مدل: ${single.error.message}`);
     }
+    const msgObj = single.choices?.[0]?.message;
+    const primary = msgObj?.content;
+    const fallbackReasoning = msgObj?.reasoning_content || msgObj?.reasoning || null;
     return {
-      content: single.choices?.[0]?.message?.content ?? null,
+      content: primary && primary.trim() ? primary : fallbackReasoning,
       finishReason: single.choices?.[0]?.finish_reason ?? null,
     };
   } catch (err) {
@@ -521,6 +530,185 @@ interface RawParsedAiJson {
   }>;
 }
 
+type RawFactorDict = Record<string, unknown>;
+
+function extractRawFactorsFromParsed(parsed: unknown): RawFactorDict[] {
+  if (!parsed || typeof parsed !== 'object') return [];
+  const root = parsed as Record<string, unknown>;
+  const containers: Record<string, unknown>[] = [root];
+  for (const wk of ['result', 'data', 'analysis', 'report', 'lab_report', 'output']) {
+    const nested = root[wk];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      containers.push(nested as Record<string, unknown>);
+    }
+  }
+
+  const candidateKeys = [
+    'factors',
+    'lab_factors',
+    'test_factors',
+    'parameters',
+    'biomarkers',
+    'results',
+    'lab_results',
+    'test_results',
+    'tests',
+    'items',
+    'analytes',
+    'findings',
+    'blood_tests',
+    'values',
+    'metrics',
+  ];
+
+  for (const container of containers) {
+    const splitCombined: RawFactorDict[] = [];
+    for (const sk of ['abnormal_factors', 'normal_factors', 'abnormal_results', 'normal_results']) {
+      const part = container[sk];
+      if (Array.isArray(part)) {
+        for (const item of part) {
+          if (item && typeof item === 'object') splitCombined.push(item as RawFactorDict);
+        }
+      }
+    }
+    if (splitCombined.length > 0) return splitCombined;
+
+    for (const gk of ['panels', 'categories', 'sections', 'groups', 'panel_results']) {
+      const groups = container[gk];
+      if (Array.isArray(groups)) {
+        const grouped: RawFactorDict[] = [];
+        for (const grp of groups) {
+          if (!grp || typeof grp !== 'object') continue;
+          const gObj = grp as Record<string, unknown>;
+          for (const ck of candidateKeys) {
+            const sub = gObj[ck];
+            if (Array.isArray(sub)) {
+              for (const item of sub) {
+                if (item && typeof item === 'object') grouped.push(item as RawFactorDict);
+              }
+              break;
+            }
+          }
+        }
+        if (grouped.length > 0) return grouped;
+      }
+    }
+
+    for (const key of candidateKeys) {
+      const val = container[key];
+      if (Array.isArray(val) && val.length > 0) {
+        const items = val.filter((x): x is RawFactorDict => Boolean(x && typeof x === 'object'));
+        if (items.length > 0) return items;
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const entries = Object.entries(val as Record<string, unknown>);
+        if (entries.length > 0) {
+          return entries
+            .filter(([, v]) => v !== null && v !== undefined)
+            .map(([k, v]) =>
+              typeof v === 'object'
+                ? { name: k, ...(v as RawFactorDict) }
+                : { name: k, value: String(v) }
+            );
+        }
+      }
+    }
+  }
+  return [];
+}
+
+function parseFactorsHeuristicallyFromOcr(ocrText: string): LabFactor[] {
+  if (!ocrText.trim()) return [];
+  const normalized = ocrText
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/٫/g, '.');
+
+  const skipNameRe =
+    /^(?:page|صفحه|date|تاریخ|time|ساعت|patient|بیمار|name|نام|age|سن|sex|gender|جنس|doctor|physician|پزشک|lab|laboratory|آزمایشگاه|sample|نمونه|id|کد|tel|phone|address|test\s*name|result|unit|reference|normal\s*range|ref\.?\s*range|flag|status)$/i;
+  const rangeRe = /(\d+(?:\.\d+)?)\s*(?:-|–|—|to|تا)\s*(\d+(?:\.\d+)?)/i;
+  const qualRe = /\b(positive|negative|reactive|non[-\s]?reactive|trace|detected|not\s+detected|normal|abnormal)\b/i;
+  const rowNumRe = /^([A-Za-z][A-Za-z0-9\s\-/().,+%]{1,48}?)\s*[:|\t ]+\s*([<>]?\s*\d+(?:\.\d+)?)\s*(.*)$/;
+
+  const out: LabFactor[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    let line = rawLine.replace(/^\s*[-*|•]+\s*/, '').trim();
+    if (!line || line.length < 4 || line.startsWith('---')) continue;
+    if (line.includes('|')) {
+      const cells = line.split('|').map((c) => c.trim()).filter(Boolean);
+      if (cells.length >= 2) line = cells.join('   ');
+    }
+
+    let name = '';
+    let value = '';
+    let rest = '';
+    const mNum = line.match(rowNumRe);
+    if (mNum) {
+      name = mNum[1].replace(/^[\s:|\-]+|[\s:|\-]+$/g, '');
+      value = mNum[2].replace(/\s+/g, '');
+      rest = mNum[3].trim();
+    } else {
+      const mQual = line.match(qualRe);
+      if (mQual && mQual.index !== undefined && mQual.index >= 2) {
+        name = line.slice(0, mQual.index).replace(/^[\s:|\-]+|[\s:|\-]+$/g, '');
+        value = mQual[1].trim();
+        rest = line.slice(mQual.index + mQual[0].length).trim();
+      }
+    }
+
+    if (!name || !value || skipNameRe.test(name) || name.length < 2 || /^\d+$/.test(name)) continue;
+    if (seen.has(name.toLowerCase())) continue;
+
+    let refMin: number | undefined;
+    let refMax: number | undefined;
+    let refRange = '';
+    let unit = '';
+    const mRange = rest.match(rangeRe);
+    if (mRange && mRange.index !== undefined) {
+      refRange = mRange[0].trim();
+      const lo = Number.parseFloat(mRange[1]);
+      const hi = Number.parseFloat(mRange[2]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+        refMin = lo;
+        refMax = hi;
+      }
+      const before = rest.slice(0, mRange.index).replace(/^[\s:()[\]-]+|[\s:()[\]-]+$/g, '');
+      if (before && before.length <= 24) unit = before;
+    } else if (rest) {
+      const tok = rest.split(/\s+/)[0].replace(/[,;()]/g, '');
+      if (tok.length <= 18 && !/^\d/.test(tok)) unit = tok;
+    }
+
+    let status: FactorStatus = 'ناشناخت';
+    const lv = value.toLowerCase();
+    if (['negative', 'non-reactive', 'non reactive', 'not detected', 'normal'].includes(lv)) {
+      status = 'نرمال';
+    } else if (['positive', 'reactive', 'detected', 'abnormal'].includes(lv)) {
+      status = 'بالا';
+    } else if (refMin !== undefined && refMax !== undefined) {
+      const numV = Number.parseFloat(value.replace(/^[<>]/, ''));
+      if (Number.isFinite(numV)) {
+        status = numV < refMin ? 'پایین' : numV > refMax ? 'بالا' : 'نرمال';
+      }
+    }
+
+    seen.add(name.toLowerCase());
+    out.push({
+      name,
+      value,
+      unit,
+      reference_range: refRange,
+      ...(refMin !== undefined && refMax !== undefined
+        ? { reference_min: refMin, reference_max: refMax }
+        : {}),
+      status,
+      explanation_fa: `مقدار ${name} برابر ${value}${unit ? ` ${unit}` : ''} ثبت شده است${refRange ? ` (محدوده مرجع: ${refRange}).` : '.'}`,
+    });
+  }
+  return out;
+}
+
 function normalizeParsedAiResult(parsed: RawParsedAiJson): AiAnalysisResult {
   const tagMap: Record<string, HealthLabel> = {};
   const tagItems = parsed.tag_items ?? (Array.isArray(parsed.tags) ? parsed.tags : null);
@@ -549,6 +737,8 @@ function normalizeParsedAiResult(parsed: RawParsedAiJson): AiAnalysisResult {
     ? (parsed.suggested_category as TestCategory)
     : undefined;
 
+  const rawFactors = extractRawFactorsFromParsed(parsed);
+
   return {
     test_type: parsed.test_type || 'آزمایش پزشکی',
     ...(suggestedCategory ? { suggested_category: suggestedCategory } : {}),
@@ -566,23 +756,31 @@ function normalizeParsedAiResult(parsed: RawParsedAiJson): AiAnalysisResult {
     },
     tags: tagMap,
     possible_reasons: (parsed.possible_reasons || []).slice(0, 3).map(String),
-    factors: (parsed.factors || []).map((f) => ({
-      name: f.name || '',
-      value: String(f.value ?? ''),
-      unit: f.unit ? String(f.unit) : '',
-      reference_range: f.reference_range ? String(f.reference_range) : '',
-      ...(typeof f.reference_min === 'number'
-        ? { reference_min: f.reference_min }
-        : {}),
-      ...(typeof f.reference_max === 'number'
-        ? { reference_max: f.reference_max }
-        : {}),
-      status: normalizeFactorStatus(f.status || ''),
-      ...(f.clinical_significance
-        ? { clinical_significance: String(f.clinical_significance) }
-        : {}),
-      explanation_fa: f.explanation_fa || '',
-    })),
+    factors: rawFactors
+      .map((f) => ({
+        name: String(f.name ?? f.test_name ?? f.factor ?? f.parameter ?? f.title ?? '').trim(),
+        value: String(f.value ?? f.result ?? f.measured_value ?? '').trim(),
+        unit: f.unit ? String(f.unit) : f.units ? String(f.units) : '',
+        reference_range: String(
+          f.reference_range ?? f.normal_range ?? f.ref_range ?? f.range ?? ''
+        ),
+        ...(typeof f.reference_min === 'number'
+          ? { reference_min: f.reference_min }
+          : {}),
+        ...(typeof f.reference_max === 'number'
+          ? { reference_max: f.reference_max }
+          : {}),
+        status: normalizeFactorStatus(
+          String(f.status ?? f.flag ?? f.interpretation ?? '')
+        ),
+        ...(f.clinical_significance
+          ? { clinical_significance: String(f.clinical_significance) }
+          : {}),
+        explanation_fa: String(
+          f.explanation_fa ?? f.explanation ?? f.description_fa ?? ''
+        ),
+      }))
+      .filter((f) => Boolean(f.name || f.value)),
   };
 }
 
@@ -1432,6 +1630,28 @@ async function executeAiAnalysisPhase(
       undefined,
       jobId
     );
+    if (aiResult.factors.length === 0 && combinedOcrText.length >= 25) {
+      try {
+        const recParsed = (await callOpenAiJsonCompletion(
+          `متن آزمایش:\n${combinedOcrText}`,
+          settings,
+          'detailed thinking off\n/no_think\nExtract EVERY lab test factor with a result from the text into {"factors": [{"name": "string", "value": "string", "unit": "string", "reference_range": "string", "status": "normal|high|low|unknown", "explanation_fa": "یک جمله ساده فارسی"}]}. Return ONLY valid JSON.',
+          `${jobId}-rec`
+        )) as RawParsedAiJson;
+        const recNorm = normalizeParsedAiResult(recParsed);
+        if (recNorm.factors.length > 0) {
+          aiResult = { ...aiResult, factors: recNorm.factors };
+        }
+      } catch {
+        // Fall through to OCR table parser
+      }
+      if (aiResult.factors.length === 0) {
+        const heuristic = parseFactorsHeuristicallyFromOcr(combinedOcrText);
+        if (heuristic.length > 0) {
+          aiResult = { ...aiResult, factors: heuristic };
+        }
+      }
+    }
   }
 
   const dartScore = Math.round((aiResult.health_rating.score / 2) * 10) / 10;
