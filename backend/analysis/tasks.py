@@ -207,7 +207,7 @@ def _resolve_llm_max_tokens() -> int:
                 return val
         except ValueError:
             pass
-    return 8192
+    return 4096
 
 
 def _extract_completion_json(
@@ -412,7 +412,7 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
     return pytesseract.image_to_string(img, lang="fas+eng").strip()
 
 
-@shared_task(bind=True, max_retries=2)
+@shared_task(bind=True, max_retries=0, soft_time_limit=300, time_limit=330)
 def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
     logger.info(
         "[job=%s] Starting process_lab_report_job (ai_only=%s, USE_SQLITE=%s, USE_LOCAL_STORAGE=%s)",
@@ -512,7 +512,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         env_var = (active_config.api_key_env_var if active_config and active_config.api_key_env_var else "LLM_API_KEY")
         env_key_value = os.getenv(env_var, "").strip()
         api_key = env_key_value or settings.LLM_API_KEY
-        timeout_sec = active_config.timeout_seconds if active_config else 90
+        timeout_sec = max(15, min(300, int(active_config.timeout_seconds if active_config else 90)))
         is_trisomy = job.category == AnalysisJob.Category.TRISOMY_PREGNANCY
         if is_trisomy:
             prompt_template = (
@@ -533,17 +533,23 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
 
         def _make_openai_client(force_direct: bool):
             http_cli = None
-            if force_direct:
-                try:
-                    import httpx
+            try:
+                import httpx
 
-                    http_cli = httpx.Client(trust_env=False, timeout=timeout_sec)
-                except Exception:
-                    http_cli = None
+                http_timeout = httpx.Timeout(
+                    connect=10.0,
+                    read=float(timeout_sec),
+                    write=30.0,
+                    pool=10.0,
+                )
+                http_cli = httpx.Client(trust_env=not force_direct, timeout=http_timeout)
+            except Exception:
+                http_cli = None
             cli = OpenAI(
                 base_url=base_url,
                 api_key=api_key,
-                timeout=timeout_sec,
+                timeout=float(timeout_sec),
+                max_retries=0,
                 **({"http_client": http_cli} if http_cli is not None else {}),
             )
             return cli, http_cli
@@ -721,6 +727,33 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                         )
                     else:
                         raise
+                except APITimeoutError as first_timeout:
+                    record_system_log(
+                        level="warn",
+                        source="llm",
+                        job_id=str(job_id),
+                        duration_ms=int((time.monotonic() - llm_started) * 1000),
+                        message=f"درخواست اول مدل پس از {timeout_sec} ثانیه زمان‌بر شد؛ تلاش مجدد سریع بدون thinking...",
+                        details={"baseUrl": base_url, "model": model_name, "error": str(first_timeout)},
+                    )
+                    fast_messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "detailed thinking off\n/no_think\n"
+                                "Output ONLY the final valid JSON object immediately. "
+                                "Do not output chain-of-thought reasoning or <think> blocks."
+                            ),
+                        },
+                        messages_payload[1],
+                    ]
+                    completion = _run_chat_completion(
+                        client,
+                        fast_messages,
+                        max_tokens=min(initial_max_tokens, 4096),
+                        use_response_format=False,
+                        disable_thinking=True,
+                    )
 
                 result_json, empty_err, choice_meta = _extract_completion_json(completion, job_id)
                 if result_json is None:
@@ -729,7 +762,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                         or (choice_meta.get("reasoning_chars") or 0) > 0
                     )
                     retry_max_tokens = (
-                        max(initial_max_tokens * 2, 16384)
+                        max(initial_max_tokens * 2, 8192)
                         if choice_meta.get("finish_reason") == "length"
                         else initial_max_tokens
                     )
@@ -879,11 +912,26 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         job.save()
 
         AuditEvent.objects.create(job=job, event_type="job_completed", detail={"score": score})
+        record_system_log(
+            level="info",
+            source="pipeline",
+            job_id=str(job_id),
+            message=f"تحلیل آزمایش با موفقیت تکمیل شد (امتیاز {score}/10)",
+            details={"score": score, "model": model_name},
+        )
         logger.info("[job=%s] Job completed successfully (score=%s)", job_id, score)
         _broadcast(job, "job:done")
 
     except Exception as exc:
         logger.exception("[job=%s] process_lab_report_job failed: %s", job_id, exc)
+        record_system_log(
+            level="error",
+            source="pipeline",
+            job_id=str(job_id),
+            message=f"پردازش آزمایش متوقف شد: {exc}",
+            details={"errorType": type(exc).__name__},
+            traceback_text=tb_module.format_exc(),
+        )
         job.status = AnalysisJob.Status.FAILED
         job.stage = "failed"
         job.error_message = str(exc)

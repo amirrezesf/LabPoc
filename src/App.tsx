@@ -242,6 +242,74 @@ export default function App() {
     handleQueueJobEvent
   );
 
+  // HTTP polling fallback for active job (guarantees completion/failure updates even if WS disconnects or runs behind WSGI)
+  useEffect(() => {
+    if (
+      !authToken ||
+      !activeJobId ||
+      (screen !== 'ocr' && screen !== 'ai') ||
+      activeJob?.status === 'done' ||
+      activeJob?.status === 'failed'
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const pollActiveJob = async () => {
+      try {
+        const res = await apiFetch(
+          `/api/jobs/${encodeURIComponent(activeJobId)}/`
+        );
+        if (!res.ok || cancelled) return;
+        const fresh = (await res.json()) as AnalysisJob;
+        if (!cancelled) {
+          handleWsJobUpdate(fresh);
+        }
+      } catch {
+        // Ignore transient network errors; next poll will retry
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollActiveJob();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [authToken, activeJobId, activeJob?.status, screen, handleWsJobUpdate]);
+
+  // Silent queue polling fallback when queue screen is open or jobs are actively running
+  useEffect(() => {
+    if (!authToken || !currentUser || (screen !== 'queue' && activeQueueCount === 0)) {
+      return;
+    }
+
+    let cancelled = false;
+    const pollQueue = async () => {
+      try {
+        const res = await apiFetch('/api/jobs/?page=1&page_size=50');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as PaginatedJobsResponse;
+        if (!cancelled && Array.isArray(data.results)) {
+          handleQueueSnapshot(data.results);
+        }
+      } catch {
+        // Ignore transient errors
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollQueue();
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [authToken, currentUser, screen, activeQueueCount, handleQueueSnapshot]);
+
   const handleSelectJob = async (job: AnalysisJob) => {
     setActiveJob(job);
     setScreen(screenForJob(job));
