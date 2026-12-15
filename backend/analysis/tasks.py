@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -115,6 +116,106 @@ def _check_image_sharpness(img: Image.Image) -> float:
     edges = gray.filter(ImageFilter.FIND_EDGES)
     stat = ImageStat.Stat(edges)
     return float(stat.stddev[0])
+
+
+def _extract_text_from_message_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                text_attr = getattr(item, "text", None)
+                if isinstance(text_attr, str):
+                    parts.append(text_attr)
+        return "\n".join(parts)
+    return ""
+
+
+def _strip_think_and_fences(raw: str) -> str:
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fence_match and fence_match.group(1):
+        return fence_match.group(1).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    return cleaned
+
+
+def _parse_llm_json_response(raw_text: str) -> dict[str, Any]:
+    cleaned = _strip_think_and_fences(raw_text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(cleaned[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise ValueError("پاسخ مدل در قالب JSON معتبر نیست.")
+
+
+def _extract_completion_json(completion: Any, job_id: str) -> tuple[dict[str, Any] | None, str]:
+    choices = getattr(completion, "choices", None) or []
+    if not choices:
+        return None, "پاسخ مدل فاقد choices بود."
+
+    choice = choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
+    message = getattr(choice, "message", None)
+    if message is None:
+        return None, f"پاسخ مدل فاقد message بود (finish_reason={finish_reason})."
+
+    refusal = getattr(message, "refusal", None)
+    raw_content = getattr(message, "content", None)
+    text_content = _extract_text_from_message_content(raw_content).strip()
+
+    extra = getattr(message, "model_extra", None) or {}
+    reasoning_text = (
+        getattr(message, "reasoning_content", None)
+        or getattr(message, "reasoning", None)
+        or (extra.get("reasoning_content") if isinstance(extra, dict) else None)
+        or (extra.get("reasoning") if isinstance(extra, dict) else None)
+        or ""
+    )
+
+    logger.info(
+        "[job=%s] LLM choice meta -> finish_reason=%s content_type=%s content_chars=%d reasoning_chars=%d has_refusal=%s",
+        job_id,
+        finish_reason,
+        type(raw_content).__name__,
+        len(text_content),
+        len(reasoning_text) if isinstance(reasoning_text, str) else 0,
+        bool(refusal),
+    )
+
+    if text_content:
+        return _parse_llm_json_response(text_content), ""
+
+    if isinstance(reasoning_text, str) and reasoning_text.strip():
+        try:
+            return _parse_llm_json_response(reasoning_text), ""
+        except Exception:
+            pass
+
+    if refusal:
+        return None, f"مدل از پاسخ‌گویی خودداری کرد: {refusal}"
+    if finish_reason == "length":
+        return None, "خروجی مدل پیش از تکمیل متن به محدودیت طول پاسخ (finish_reason=length) رسید و خالی ماند."
+    if finish_reason == "content_filter":
+        return None, "پاسخ مدل توسط فیلتر ایمنی ارائه‌دهنده مسدود شد (content_filter)."
+    return None, f"مدل هیچ متنی برنگرداند (content=None, finish_reason={finish_reason})."
 
 
 def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tuple[dict, Any]:
@@ -345,22 +446,51 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         job.save(update_fields=["stage", "progress", "updated_at"])
         _broadcast(job, "ai:step", "تولید تحلیل هوشمند به زبان فارسی...")
 
-        completion = client.chat.completions.create(
-            model=model_name,
-            temperature=temperature,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Return ONLY valid JSON matching the requested schema.",
-                },
-                {"role": "user", "content": rendered_prompt},
-            ],
-            response_format={"type": "json_object"},
-        )
+        messages_payload = [
+            {
+                "role": "system",
+                "content": "Return ONLY valid JSON matching the requested schema.",
+            },
+            {"role": "user", "content": rendered_prompt},
+        ]
 
-        raw_ai_content = completion.choices[0].message.content
-        logger.info("[job=%s] LLM response received (chars=%d)", job_id, len(raw_ai_content or ""))
-        result_json = json.loads(raw_ai_content)
+        try:
+            completion = client.chat.completions.create(
+                model=model_name,
+                temperature=temperature,
+                messages=messages_payload,
+                response_format={"type": "json_object"},
+            )
+        except Exception as req_exc:
+            if "response_format" in str(req_exc).lower():
+                logger.warning(
+                    "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
+                    job_id,
+                    req_exc,
+                )
+                completion = client.chat.completions.create(
+                    model=model_name,
+                    temperature=temperature,
+                    messages=messages_payload,
+                )
+            else:
+                raise
+
+        result_json, empty_err = _extract_completion_json(completion, job_id)
+        if result_json is None:
+            logger.warning(
+                "[job=%s] Empty/null LLM content (%s); retrying once without response_format=json_object",
+                job_id,
+                empty_err,
+            )
+            completion = client.chat.completions.create(
+                model=model_name,
+                temperature=temperature,
+                messages=messages_payload,
+            )
+            result_json, retry_err = _extract_completion_json(completion, job_id)
+            if result_json is None:
+                raise ValueError(retry_err or empty_err or "مدل پاسخ معتبری برنگرداند.")
         if is_trisomy:
             all_rows = list(result_json.get("main_results") or []) + list(result_json.get("additional_results") or [])
             high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
