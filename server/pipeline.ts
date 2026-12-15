@@ -11,9 +11,15 @@ import {
   type LlmSettings,
   type TestCategory,
   type TrisomyAdditionalResult,
+  type TrisomyBiochemistryFactor,
   type TrisomyDetails,
+  type TrisomyExtractedFactors,
+  type TrisomyFinalResult,
   type TrisomyMainResult,
+  type TrisomyOverallClassification,
   type TrisomyRiskCategory,
+  type TrisomyRiskSource,
+  type TrisomyScreeningMethod,
 } from '../src/types/lab.ts';
 import {
   filterApplicableUnreadableFields,
@@ -785,17 +791,50 @@ function normalizeParsedAiResult(parsed: RawParsedAiJson): AiAnalysisResult {
 }
 
 interface RawTrisomyJson {
+  is_screening_report?: boolean;
   is_cfdna_report?: boolean;
-  test_type?: string;
+  screening_method?: string | null;
+  test_type?: string | null;
   test_categories?: string[];
   fetal_fraction_percent?: number | string | null;
   fetal_sex?: string | null;
+  factors?: {
+    maternal?: Record<string, unknown>;
+    ultrasound?: Record<string, unknown>;
+    biochemistry?: Array<Record<string, unknown>>;
+    cfdna?: Record<string, unknown>;
+    risk_basis_note?: string | null;
+    calculation_software?: string | null;
+    operator?: string | null;
+  };
+  overall_screening_classification?: {
+    raw?: string | null;
+    normalized?: string | null;
+    source?: string | null;
+    scope?: string | null;
+  };
+  items?: Array<{
+    name?: string;
+    background_risk_raw?: string | null;
+    adjusted_risk_raw?: string | null;
+    adjusted_risk_denominator?: number | string | null;
+    risk_category_raw?: string | null;
+    risk_category_source?: string | null;
+    risk_category?: string | null;
+    inconclusive?: boolean;
+    explanation_fa?: string | null;
+  }>;
   main_results?: Array<{
     condition?: string;
     disease_name?: string | null;
+    background_risk_raw?: string | null;
+    adjusted_risk_raw?: string | null;
+    adjusted_risk_denominator?: number | string | null;
     risk_category_raw?: string | null;
+    risk_category_source?: string | null;
     risk_category?: string;
     numeric_risk?: string | null;
+    inconclusive?: boolean;
     explanation_fa?: string | null;
   }>;
   additional_results?: Array<{
@@ -804,10 +843,78 @@ interface RawTrisomyJson {
     risk_category?: string;
     explanation_fa?: string | null;
   }>;
+  final_result?: string | null;
+  inconclusive?: boolean;
   unreadable_fields?: string[];
   notes?: string[];
   summary_fa?: string;
   possible_reasons?: string[];
+}
+
+function parseOptionalNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.round(raw * 1000) / 1000;
+  }
+  if (typeof raw === 'string') {
+    const normalized = raw
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/,/g, '')
+      .trim();
+    if (!normalized) return null;
+    const match = normalized.match(/-?\d+(?:\.\d+)?/);
+    if (!match) return null;
+    const num = Number.parseFloat(match[0]);
+    return Number.isFinite(num) ? Math.round(num * 1000) / 1000 : null;
+  }
+  return null;
+}
+
+function parseAdjustedDenominator(
+  rawDenom: unknown,
+  adjustedRiskRaw: string | null
+): number | null {
+  const fromField = parseOptionalNumber(rawDenom);
+  if (fromField !== null && fromField > 0) return fromField;
+  if (!adjustedRiskRaw) return null;
+  const normalized = adjustedRiskRaw
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/,/g, '')
+    .trim();
+  const match = normalized.match(/\d+(?:\.\d+)?\s*[:/]\s*(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const denom = Number.parseFloat(match[1]);
+  return Number.isFinite(denom) && denom > 0 ? denom : null;
+}
+
+function cleanOptionalString(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  return s ? s : null;
+}
+
+function normalizeScreeningMethod(
+  raw: unknown,
+  hintText: string | null | undefined
+): TrisomyScreeningMethod {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (
+    clean === 'cfdna' ||
+    clean === 'combined_first_trimester' ||
+    clean === 'quad_marker' ||
+    clean === 'other'
+  ) {
+    return clean;
+  }
+  const hint = (hintText || '').toLowerCase();
+  if (/cfdna|nipt|cell[- ]?free|سل‌فری|سل فری/.test(hint)) return 'cfdna';
+  if (/quad|کواد/.test(hint)) return 'quad_marker';
+  if (/nt|fmf|combined|double\s*marker|سه‌ماهه|سه ماهه|ترکیبی/.test(hint)) {
+    return 'combined_first_trimester';
+  }
+  return 'other';
 }
 
 function normalizeFetalSex(raw: unknown): 'Female' | 'Male' | null {
@@ -832,101 +939,306 @@ function riskToHealthLabel(risk: TrisomyRiskCategory): HealthLabel {
 function riskToPersianVerdict(risk: TrisomyRiskCategory): string {
   if (risk === 'low_risk') return 'منفی (کم‌خطر)';
   if (risk === 'high_risk') return 'مثبت (پرخطر)';
-  if (risk === 'intermediate') return 'بینابینی (ریسک مرزی)';
+  if (risk === 'intermediate') return 'خطر متوسط (بینابینی)';
   return 'نامشخص';
 }
 
-function defaultRiskExplanationFa(
-  condition: string,
+function fixedItemExplanationFa(
   risk: TrisomyRiskCategory,
-  rawRisk: string | null,
-  numericRisk: string | null
+  source: TrisomyRiskSource,
+  inconclusive: boolean
 ): string {
-  const rawPart = rawRisk ? ` («${rawRisk}»)` : '';
-  const numPart = numericRisk ? ` با ریسک عددی ${numericRisk}` : '';
-  if (risk === 'low_risk') {
-    return `نتیجه ${condition} در برگه آزمایش منفی / کم‌خطر${rawPart}${numPart} است و نیازمند مرور روتین با پزشک معالج است.`;
+  if (inconclusive) {
+    return 'نتیجه‌ی این مورد در گزارش نامشخص یا ناقص است.';
   }
-  if (risk === 'high_risk') {
-    return `نتیجه ${condition} در برگه غربالگری مثبت / پرخطر${rawPart}${numPart} گزارش شده است؛ غربالگری تشخیص قطعی نیست و مشاوره تخصصی زنان یا ژنتیک توصیه می‌شود.`;
+  if (source === 'lab_label') {
+    if (risk === 'low_risk') return 'آزمایشگاه این مورد را کم‌خطر اعلام کرده است.';
+    if (risk === 'intermediate')
+      return 'آزمایشگاه این مورد را در گروه خطر متوسط قرار داده است.';
+    if (risk === 'high_risk') return 'آزمایشگاه این مورد را پرخطر اعلام کرده است.';
   }
-  if (risk === 'intermediate') {
-    return `نتیجه ${condition} در محدوده بینابینی / مرزی${rawPart}${numPart} قرار دارد؛ بررسی با پزشک معالج و در صورت صلاحدید آزمایش تکمیلی توصیه می‌شود.`;
+  if (source === 'numeric_cutoff') {
+    if (risk === 'low_risk') {
+      return 'بر اساس ریسک تعدیل‌شده‌ی چاپ‌شده در گزارش و آستانه‌ی عددی تعریف‌شده در سیستم، این مورد کم‌خطر طبقه‌بندی شده است.';
+    }
+    if (risk === 'high_risk') {
+      return 'بر اساس ریسک تعدیل‌شده‌ی چاپ‌شده در گزارش و آستانه‌ی عددی تعریف‌شده در سیستم، این مورد پرخطر طبقه‌بندی شده است.';
+    }
   }
-  return `وضعیت ${condition} در برگه استخراج‌شده نامشخص یا نیازمند بررسی مجدد${rawPart} ثبت شده است؛ لطفاً برگه اصلی را با پزشک خود بررسی کنید.`;
+  return 'طبقه‌بندی این مورد در گزارش مشخص نشده است.';
+}
+
+function fixedSummaryFa(finalResult: TrisomyFinalResult): string {
+  if (finalResult === 'negative') {
+    return 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است. این نتیجه جایگزین نظر پزشک نیست.';
+  }
+  if (finalResult === 'intermediate_risk') {
+    return 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری در گروه خطر متوسط قرار دارد. برای بررسی و تصمیم‌گیری درباره پیگیری‌های لازم با پزشک خود مشورت کنید.';
+  }
+  if (finalResult === 'positive') {
+    return 'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری پرخطر ارزیابی شده است. لطفاً با پزشک خود مشورت کنید.';
+  }
+  return 'نتیجه‌ی گزارش مشخص یا کامل نیست و ممکن است نیاز به بررسی یا آزمایش مجدد باشد. لطفاً با پزشک خود مشورت کنید.';
 }
 
 function normalizeTrisomyResult(
   parsed: RawTrisomyJson,
-  job: AnalysisJob
+  job: AnalysisJob,
+  highRiskCutoff = 100
 ): AiAnalysisResult {
-  if (parsed.is_cfdna_report === false) {
+  if (parsed.is_screening_report === false || parsed.is_cfdna_report === false) {
     throw new Error(
       'متن استخراج‌شده مربوط به گزارش معتبر غربالگری بارداری و تریزومی نیست. لطفاً تصویر واضح برگه آزمایش را بارگذاری کنید.'
     );
   }
 
-  const rawFetalFraction = parsed.fetal_fraction_percent;
-  const fetalFraction =
-    typeof rawFetalFraction === 'number' && Number.isFinite(rawFetalFraction)
-      ? rawFetalFraction
-      : typeof rawFetalFraction === 'string' && rawFetalFraction.trim()
-        ? Number.parseFloat(rawFetalFraction)
-        : null;
+  const testType = cleanOptionalString(parsed.test_type) || job.trisomy_type || 'غربالگری بارداری و تریزومی';
+  const screeningMethod = normalizeScreeningMethod(
+    parsed.screening_method,
+    `${testType} ${job.trisomy_type || ''}`
+  );
+
+  // Extract structured factors (new schema) + top-level fallbacks (legacy schema)
+  const rawFactors = parsed.factors && typeof parsed.factors === 'object' ? parsed.factors : {};
+  const rawMaternal =
+    rawFactors.maternal && typeof rawFactors.maternal === 'object'
+      ? rawFactors.maternal
+      : undefined;
+  const rawUltrasound =
+    rawFactors.ultrasound && typeof rawFactors.ultrasound === 'object'
+      ? rawFactors.ultrasound
+      : undefined;
+  const rawCfdna =
+    rawFactors.cfdna && typeof rawFactors.cfdna === 'object'
+      ? rawFactors.cfdna
+      : undefined;
+  const rawBiochem = Array.isArray(rawFactors.biochemistry)
+    ? rawFactors.biochemistry
+    : [];
+
+  const rawFetalFraction =
+    rawCfdna?.fetal_fraction_percent ??
+    rawCfdna?.fetal_fraction_raw ??
+    parsed.fetal_fraction_percent;
+  const parsedFetalFraction = parseOptionalNumber(rawFetalFraction);
   const cleanFetalFraction =
-    fetalFraction !== null && Number.isFinite(fetalFraction)
-      ? Math.round(fetalFraction * 100) / 100
+    parsedFetalFraction !== null && parsedFetalFraction >= 0 && parsedFetalFraction <= 100
+      ? Math.round(parsedFetalFraction * 100) / 100
       : null;
 
-  const fetalSex = normalizeFetalSex(parsed.fetal_sex);
+  const fetalSexRaw = cleanOptionalString(rawCfdna?.fetal_sex_raw ?? parsed.fetal_sex);
+  const fetalSex = normalizeFetalSex(fetalSexRaw);
+
+  const biochemistry: TrisomyBiochemistryFactor[] = rawBiochem
+    .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+    .map((b) => ({
+      marker: String(b.marker || '').trim(),
+      value_raw: cleanOptionalString(b.value_raw),
+      value: parseOptionalNumber(b.value ?? b.value_raw),
+      unit: cleanOptionalString(b.unit),
+      mom_raw: cleanOptionalString(b.mom_raw),
+      mom: parseOptionalNumber(b.mom ?? b.mom_raw),
+      sample_date: cleanOptionalString(b.sample_date),
+      equipment: cleanOptionalString(b.equipment),
+      reference_range_raw: cleanOptionalString(b.reference_range_raw),
+    }))
+    .filter((b) => Boolean(b.marker));
+
+  const extractedFactors: TrisomyExtractedFactors | undefined =
+    rawMaternal ||
+    rawUltrasound ||
+    biochemistry.length > 0 ||
+    rawCfdna ||
+    rawFactors.risk_basis_note ||
+    rawFactors.calculation_software ||
+    rawFactors.operator
+      ? {
+          maternal: rawMaternal
+            ? {
+                age_years: parseOptionalNumber(rawMaternal.age_years),
+                weight_kg: parseOptionalNumber(rawMaternal.weight_kg),
+                height_raw: cleanOptionalString(rawMaternal.height_raw),
+                race_origin_raw: cleanOptionalString(rawMaternal.race_origin_raw),
+                parity:
+                  rawMaternal.parity !== undefined && rawMaternal.parity !== null
+                    ? (rawMaternal.parity as string | number)
+                    : null,
+                smoking:
+                  rawMaternal.smoking !== undefined && rawMaternal.smoking !== null
+                    ? (rawMaternal.smoking as string | boolean)
+                    : null,
+                diabetes:
+                  rawMaternal.diabetes !== undefined && rawMaternal.diabetes !== null
+                    ? (rawMaternal.diabetes as string | boolean)
+                    : null,
+                mother_had_preeclampsia:
+                  rawMaternal.mother_had_preeclampsia !== undefined &&
+                  rawMaternal.mother_had_preeclampsia !== null
+                    ? (rawMaternal.mother_had_preeclampsia as string | boolean)
+                    : null,
+                conception_method: cleanOptionalString(rawMaternal.conception_method),
+              }
+            : undefined,
+          ultrasound: rawUltrasound
+            ? {
+                gestational_age_raw: cleanOptionalString(rawUltrasound.gestational_age_raw),
+                gestational_weeks: parseOptionalNumber(rawUltrasound.gestational_weeks),
+                gestational_days: parseOptionalNumber(rawUltrasound.gestational_days),
+                dating_method: cleanOptionalString(rawUltrasound.dating_method),
+                crl_mm: parseOptionalNumber(rawUltrasound.crl_mm),
+                nt_mm: parseOptionalNumber(rawUltrasound.nt_mm),
+                fetal_heart_rate_bpm: parseOptionalNumber(rawUltrasound.fetal_heart_rate_bpm),
+                fetal_heart_activity: cleanOptionalString(rawUltrasound.fetal_heart_activity),
+                other: Array.isArray(rawUltrasound.other)
+                  ? rawUltrasound.other.filter(Boolean).map(String)
+                  : [],
+              }
+            : undefined,
+          biochemistry,
+          cfdna: rawCfdna
+            ? {
+                fetal_fraction_raw: cleanOptionalString(rawCfdna.fetal_fraction_raw),
+                fetal_fraction_percent: cleanFetalFraction,
+                fetal_sex_raw: fetalSexRaw,
+              }
+            : undefined,
+          risk_basis_note: cleanOptionalString(rawFactors.risk_basis_note),
+          calculation_software: cleanOptionalString(rawFactors.calculation_software),
+          operator: cleanOptionalString(rawFactors.operator),
+        }
+      : undefined;
 
   const resolvedConditions = new Set<string>();
+  const hasNewItems = Array.isArray(parsed.items);
 
-  const mainResults: TrisomyMainResult[] = (parsed.main_results || []).map(
-    (item) => {
-      const condition = String(item.condition || '').trim() || 'شاخص غربالگری';
-      const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
-      const numRisk = item.numeric_risk ? String(item.numeric_risk) : null;
-      const modelPrimaryRisk = normalizeTrisomyRiskString(item.risk_category);
-      const risk = resolveTrisomyRowRisk({
-        risk_category: item.risk_category,
-        risk_category_raw: rawRisk,
-        numeric_risk: numRisk,
+  const mainResults: TrisomyMainResult[] = hasNewItems
+    ? (parsed.items || [])
+        .filter((item) => item && typeof item === 'object' && String(item.name || '').trim())
+        .map((item) => {
+          const condition = String(item.name || '').trim();
+          const bgRiskRaw = cleanOptionalString(item.background_risk_raw);
+          const adjRiskRaw = cleanOptionalString(item.adjusted_risk_raw);
+          const adjDenom = parseAdjustedDenominator(
+            item.adjusted_risk_denominator,
+            adjRiskRaw
+          );
+          const rawRisk = cleanOptionalString(item.risk_category_raw);
+          const itemInconclusive = Boolean(item.inconclusive);
+
+          const modelPrimaryRisk = normalizeTrisomyRiskString(item.risk_category);
+          const risk = resolveTrisomyRowRisk(
+            {
+              risk_category: item.risk_category,
+              risk_category_raw: rawRisk,
+              adjusted_risk_raw: adjRiskRaw,
+              adjusted_risk_denominator: adjDenom,
+              inconclusive: itemInconclusive,
+            },
+            highRiskCutoff
+          );
+
+          if (risk !== 'unclear') {
+            resolvedConditions.add(condition);
+          }
+
+          const rawSource = String(item.risk_category_source ?? '').trim();
+          let source: TrisomyRiskSource = 'not_reported';
+          if (normalizeTrisomyRiskString(rawRisk) !== 'unclear') {
+            source = 'lab_label';
+          } else if (
+            rawSource === 'lab_label' &&
+            modelPrimaryRisk !== 'unclear' &&
+            risk === modelPrimaryRisk
+          ) {
+            source = 'lab_label';
+          } else if (risk !== 'unclear' && (adjRiskRaw || adjDenom)) {
+            source = 'numeric_cutoff';
+          }
+
+          const explanationFa =
+            modelPrimaryRisk === risk && cleanOptionalString(item.explanation_fa)
+              ? String(item.explanation_fa).trim()
+              : fixedItemExplanationFa(risk, source, itemInconclusive);
+
+          return {
+            condition,
+            disease_name: null,
+            background_risk_raw: bgRiskRaw,
+            adjusted_risk_raw: adjRiskRaw,
+            adjusted_risk_denominator: adjDenom,
+            risk_category_raw: rawRisk,
+            risk_category_source: source,
+            risk_category: risk,
+            numeric_risk: adjRiskRaw,
+            inconclusive: itemInconclusive,
+            explanation_fa: explanationFa,
+          };
+        })
+    : (parsed.main_results || []).map((item) => {
+        const condition = String(item.condition || '').trim() || 'شاخص غربالگری';
+        const rawRisk = cleanOptionalString(item.risk_category_raw);
+        const adjRiskRaw = cleanOptionalString(item.adjusted_risk_raw ?? item.numeric_risk);
+        const adjDenom = parseAdjustedDenominator(
+          item.adjusted_risk_denominator,
+          adjRiskRaw
+        );
+        const itemInconclusive = Boolean(item.inconclusive);
+        const modelPrimaryRisk = normalizeTrisomyRiskString(item.risk_category);
+        const risk = resolveTrisomyRowRisk(
+          {
+            risk_category: item.risk_category,
+            risk_category_raw: rawRisk,
+            numeric_risk: adjRiskRaw,
+            adjusted_risk_denominator: adjDenom,
+            inconclusive: itemInconclusive,
+          },
+          highRiskCutoff
+        );
+        if (risk !== 'unclear') {
+          resolvedConditions.add(condition);
+        }
+
+        const source: TrisomyRiskSource =
+          normalizeTrisomyRiskString(rawRisk) !== 'unclear'
+            ? 'lab_label'
+            : risk !== 'unclear' && (adjRiskRaw || adjDenom)
+              ? 'numeric_cutoff'
+              : 'not_reported';
+
+        const explanationFa =
+          modelPrimaryRisk === 'unclear' && risk !== 'unclear'
+            ? fixedItemExplanationFa(risk, source, itemInconclusive)
+            : cleanOptionalString(item.explanation_fa) ||
+              fixedItemExplanationFa(risk, source, itemInconclusive);
+
+        return {
+          condition,
+          disease_name: cleanOptionalString(item.disease_name),
+          background_risk_raw: cleanOptionalString(item.background_risk_raw),
+          adjusted_risk_raw: adjRiskRaw,
+          adjusted_risk_denominator: adjDenom,
+          risk_category_raw: rawRisk,
+          risk_category_source: source,
+          risk_category: risk,
+          numeric_risk: adjRiskRaw,
+          inconclusive: itemInconclusive,
+          explanation_fa: explanationFa,
+        };
       });
-      if (risk !== 'unclear') {
-        resolvedConditions.add(condition);
-      }
-
-      // If model left risk as 'unclear' (e.g. only numeric ratio 1:4414 or 'Intermediate' was printed)
-      // and deterministic rules resolved it, ensure explanation_fa matches the resolved risk.
-      const explanationFa =
-        modelPrimaryRisk === 'unclear' && risk !== 'unclear'
-          ? defaultRiskExplanationFa(condition, risk, rawRisk, numRisk)
-          : item.explanation_fa
-            ? String(item.explanation_fa)
-            : defaultRiskExplanationFa(condition, risk, rawRisk, numRisk);
-
-      return {
-        condition,
-        disease_name: item.disease_name ? String(item.disease_name) : null,
-        risk_category_raw: rawRisk,
-        risk_category: risk,
-        numeric_risk: numRisk,
-        explanation_fa: explanationFa,
-      };
-    }
-  );
 
   const additionalResults: TrisomyAdditionalResult[] = (
     parsed.additional_results || []
   ).map((item) => {
     const condition = String(item.condition || '').trim() || 'مورد تکمیلی';
-    const rawRisk = item.risk_category_raw ? String(item.risk_category_raw) : null;
+    const rawRisk = cleanOptionalString(item.risk_category_raw);
     const modelPrimaryRisk = normalizeTrisomyRiskString(item.risk_category);
-    const risk = resolveTrisomyRowRisk({
-      risk_category: item.risk_category,
-      risk_category_raw: rawRisk,
-    });
+    const risk = resolveTrisomyRowRisk(
+      {
+        risk_category: item.risk_category,
+        risk_category_raw: rawRisk,
+      },
+      highRiskCutoff
+    );
     if (risk !== 'unclear') {
       resolvedConditions.add(condition);
     }
@@ -937,68 +1249,153 @@ function normalizeTrisomyResult(
       risk_category: risk,
       explanation_fa:
         modelPrimaryRisk === 'unclear' && risk !== 'unclear'
-          ? defaultRiskExplanationFa(condition, risk, rawRisk, null)
-          : item.explanation_fa
-            ? String(item.explanation_fa)
-            : defaultRiskExplanationFa(condition, risk, rawRisk, null),
+          ? fixedItemExplanationFa(risk, 'lab_label', false)
+          : cleanOptionalString(item.explanation_fa) ||
+            fixedItemExplanationFa(risk, 'lab_label', false),
     };
   });
+
+  // Normalize overall_screening_classification
+  const rawOverall = parsed.overall_screening_classification;
+  let overallClassification: TrisomyOverallClassification | undefined;
+  if (rawOverall && typeof rawOverall === 'object') {
+    const overallRawText = cleanOptionalString(rawOverall.raw);
+    const normFromField = normalizeTrisomyRiskString(rawOverall.normalized);
+    const normFromRaw = normalizeTrisomyRiskString(overallRawText);
+    const resolvedOverallRisk =
+      normFromField !== 'unclear' ? normFromField : normFromRaw;
+    const mappedOverallNorm: TrisomyOverallClassification['normalized'] =
+      resolvedOverallRisk === 'high_risk'
+        ? 'high_risk'
+        : resolvedOverallRisk === 'intermediate'
+          ? 'intermediate_risk'
+          : resolvedOverallRisk === 'low_risk'
+            ? 'low_risk'
+            : 'not_specified';
+
+    const rawSrc = String(rawOverall.source ?? '').trim();
+    const overallSource: TrisomyOverallClassification['source'] =
+      rawSrc === 'explicit_report_label' ||
+      rawSrc === 'numeric_cutoff' ||
+      rawSrc === 'not_reported'
+        ? rawSrc
+        : overallRawText && mappedOverallNorm !== 'not_specified'
+          ? 'explicit_report_label'
+          : 'not_reported';
+
+    overallClassification = {
+      raw: overallRawText,
+      normalized: mappedOverallNorm,
+      source: overallSource,
+      scope: cleanOptionalString(rawOverall.scope) || 'overall',
+    };
+  }
 
   const rawUnreadableFields = (parsed.unreadable_fields || [])
     .filter(Boolean)
     .map(String);
   const unreadableFields = filterApplicableUnreadableFields(rawUnreadableFields, {
-    testType: parsed.test_type || job.trisomy_type,
+    testType,
     trisomyType: job.trisomy_type,
     fetalFractionPercent: cleanFetalFraction,
+    screeningMethod,
     resolvedConditions,
   });
   const notes = (parsed.notes || []).filter(Boolean).map(String);
 
-  const trisomyDetails: TrisomyDetails = {
-    is_cfdna_report: true,
-    fetal_fraction_percent: cleanFetalFraction,
-    fetal_sex: fetalSex,
-    main_results: mainResults,
-    additional_results: additionalResults,
-    unreadable_fields: unreadableFields,
-    notes,
-  };
-
-  // Downstream deterministic computation (Rule 4)
+  // Downstream deterministic computation
   const allRisks = [...mainResults, ...additionalResults].map(
     (r) => r.risk_category
   );
   const highCount = allRisks.filter((r) => r === 'high_risk').length;
   const intermediateCount = allRisks.filter((r) => r === 'intermediate').length;
   const unclearCount = allRisks.filter((r) => r === 'unclear').length;
+  const anyRowInconclusive = mainResults.some((r) => r.inconclusive);
   const lowFetalFraction =
     cleanFetalFraction !== null && cleanFetalFraction < 4.0;
+
+  const overallNorm = overallClassification?.normalized;
+  let finalResult: TrisomyFinalResult = 'not_specified';
+  if (overallNorm === 'high_risk' || highCount > 0) {
+    finalResult = 'positive';
+  } else if (overallNorm === 'intermediate_risk' || intermediateCount > 0) {
+    finalResult = 'intermediate_risk';
+  } else if (overallNorm === 'low_risk') {
+    finalResult =
+      parsed.inconclusive || anyRowInconclusive || lowFetalFraction
+        ? 'not_specified'
+        : 'negative';
+  } else if (
+    allRisks.length > 0 &&
+    unclearCount === 0 &&
+    !parsed.inconclusive &&
+    !anyRowInconclusive &&
+    !lowFetalFraction
+  ) {
+    finalResult = 'negative';
+  } else if (
+    parsed.final_result === 'negative' ||
+    parsed.final_result === 'intermediate_risk' ||
+    parsed.final_result === 'positive' ||
+    parsed.final_result === 'not_specified'
+  ) {
+    finalResult = parsed.final_result;
+  }
+
+  const topInconclusive =
+    Boolean(parsed.inconclusive) ||
+    anyRowInconclusive ||
+    (finalResult === 'not_specified' && allRisks.length === 0);
+
+  const trisomyDetails: TrisomyDetails = {
+    is_cfdna_report: screeningMethod === 'cfdna' || !hasNewItems,
+    is_screening_report: true,
+    screening_method: screeningMethod,
+    fetal_fraction_percent: cleanFetalFraction,
+    fetal_sex: fetalSex,
+    overall_screening_classification: overallClassification,
+    final_result: finalResult,
+    inconclusive: topInconclusive,
+    factors: extractedFactors,
+    main_results: mainResults,
+    additional_results: additionalResults,
+    unreadable_fields: unreadableFields,
+    notes,
+  };
 
   let score = 10;
   let label: HealthLabel = 'عالی';
   let reasoning =
-    'نتیجه غربالگری منفی است؛ تمام موارد استخراج‌شده در محدوده کم‌خطر گزارش شده‌اند.';
+    'بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است.';
 
-  if (highCount > 0) {
+  if (finalResult === 'positive') {
     score = 2;
     label = 'ضعیف';
-    reasoning = `نتیجه غربالگری مثبت است (${highCount} مورد پرخطر)؛ این آزمایش صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است.`;
-  } else if (intermediateCount > 0) {
+    reasoning =
+      highCount > 0
+        ? `نتیجه غربالگری پرخطر است (${highCount} مورد پرخطر)؛ این آزمایش صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است.`
+        : 'نتیجه کلی غربالگری پرخطر گزارش شده است؛ بررسی تخصصی پزشک ضروری است.';
+  } else if (finalResult === 'intermediate_risk') {
     score = 6;
     label = 'متوسط';
-    reasoning = `${intermediateCount} شاخص در محدوده ریسک بینابینی (Intermediate) گزارش شده است و سایر موارد منفی (کم‌خطر) هستند؛ مشاوره با پزشک توصیه می‌شود.`;
-  } else if (unclearCount > 0 || unreadableFields.length > 0 || lowFetalFraction) {
+    reasoning =
+      'نتیجه غربالگری در گروه خطر متوسط (Intermediate) قرار دارد؛ مشاوره با پزشک توصیه می‌شود.';
+  } else if (
+    finalResult === 'not_specified' ||
+    topInconclusive ||
+    unreadableFields.length > 0 ||
+    lowFetalFraction
+  ) {
     score = 5;
     label = 'متوسط';
     reasoning = lowFetalFraction
       ? 'کسر جنینی (Fetal Fraction) پایین‌تر از ۴٪ گزارش شده و ممکن است نیازمند بررسی یا نمونه‌گیری مجدد باشد.'
-      : 'بخشی از فیلدهای برگه نامشخص یا ناخوانا است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد.';
+      : 'بخشی از اطلاعات برگه نامشخص یا ناقص است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد.';
   } else if (notes.length > 0) {
     score = 9;
     label = 'عالی';
     reasoning =
-      'نتایج اصلی غربالگری منفی (کم‌خطر) گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است.';
+      'نتایج غربالگری کم‌خطر گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است.';
   }
 
   const tags: Record<string, HealthLabel> = {};
@@ -1021,8 +1418,8 @@ function normalizeTrisomyResult(
       status: lowFetalFraction ? 'پایین' : 'نرمال',
       clinical_significance: lowFetalFraction ? 'mild' : 'normal',
       explanation_fa: lowFetalFraction
-        ? 'درصد DNA آزاد جنینی کمتر از ۴ درصد است که می‌تواند دقت غربالگری را کاهش دهد.'
-        : 'درصد DNA آزاد جنینی در خون مادر در سطح کافی برای تفسیر برگه گزارش شده است.',
+        ? 'درصد DNA آزاد جنینی کمتر از ۴ درصد است و در یادداشت‌های گزارش ثبت شده است.'
+        : 'درصد DNA آزاد جنینی گزارش‌شده در برگه آزمایش.',
     });
   }
 
@@ -1032,7 +1429,8 @@ function normalizeTrisomyResult(
       : row.condition;
     const verdictLabel = riskToPersianVerdict(row.risk_category);
     const refDetails = [
-      row.numeric_risk ? `ریسک عددی: ${row.numeric_risk}` : '',
+      row.adjusted_risk_raw ? `ریسک تعدیل‌شده: ${row.adjusted_risk_raw}` : '',
+      row.background_risk_raw ? `ریسک پایه: ${row.background_risk_raw}` : '',
       row.risk_category_raw ? `گزارش برگه: ${row.risk_category_raw}` : '',
     ]
       .filter(Boolean)
@@ -1041,7 +1439,7 @@ function normalizeTrisomyResult(
       name: labelWithDisease,
       value: verdictLabel,
       unit: '',
-      reference_range: refDetails || 'Negative / Low risk',
+      reference_range: refDetails || '—',
       status: riskToFactorStatus(row.risk_category),
       clinical_significance:
         row.risk_category === 'high_risk'
@@ -1051,11 +1449,10 @@ function normalizeTrisomyResult(
             : 'normal',
       explanation_fa:
         row.explanation_fa ||
-        defaultRiskExplanationFa(
-          labelWithDisease,
+        fixedItemExplanationFa(
           row.risk_category,
-          row.risk_category_raw,
-          row.numeric_risk
+          row.risk_category_source || 'not_reported',
+          Boolean(row.inconclusive)
         ),
     });
   }
@@ -1066,7 +1463,7 @@ function normalizeTrisomyResult(
       name: `${row.condition} (بررسی تکمیلی)`,
       value: verdictLabel,
       unit: '',
-      reference_range: row.risk_category_raw || 'Negative / Low risk',
+      reference_range: row.risk_category_raw || '—',
       status: riskToFactorStatus(row.risk_category),
       clinical_significance:
         row.risk_category === 'high_risk'
@@ -1076,13 +1473,61 @@ function normalizeTrisomyResult(
             : 'normal',
       explanation_fa:
         row.explanation_fa ||
-        defaultRiskExplanationFa(
-          row.condition,
-          row.risk_category,
-          row.risk_category_raw,
-          null
-        ),
+        fixedItemExplanationFa(row.risk_category, 'lab_label', false),
     });
+  }
+
+  // Neutral inclusion of printed ultrasound & biochemical markers (no clinical judgment)
+  if (extractedFactors?.ultrasound) {
+    const us = extractedFactors.ultrasound;
+    if (us.nt_mm !== null && us.nt_mm !== undefined) {
+      factors.push({
+        name: 'Nuchal Translucency (NT)',
+        value: String(us.nt_mm),
+        unit: 'mm',
+        reference_range: 'مقدار ثبت‌شده در سونوگرافی',
+        status: 'نرمال',
+        clinical_significance: 'normal',
+        explanation_fa: `اندازه شفافیت پشت گردن جنین (NT) برابر با ${us.nt_mm} میلی‌متر در برگه ثبت شده است.`,
+      });
+    }
+    if (us.crl_mm !== null && us.crl_mm !== undefined) {
+      factors.push({
+        name: 'Crown-Rump Length (CRL)',
+        value: String(us.crl_mm),
+        unit: 'mm',
+        reference_range: 'مقدار ثبت‌شده در سونوگرافی',
+        status: 'نرمال',
+        clinical_significance: 'normal',
+        explanation_fa: `طول فرق سر تا نشیمنگاه جنین (CRL) برابر با ${us.crl_mm} میلی‌متر در برگه ثبت شده است.`,
+      });
+    }
+  }
+
+  for (const bio of biochemistry) {
+    const valDisplay =
+      bio.value_raw || (bio.value !== null ? String(bio.value) : '');
+    const momPart = bio.mom_raw
+      ? `MoM: ${bio.mom_raw}`
+      : bio.mom !== null
+        ? `MoM: ${bio.mom}`
+        : '';
+    const refPart = [momPart, bio.reference_range_raw || '']
+      .filter(Boolean)
+      .join(' · ');
+    if (valDisplay || momPart) {
+      factors.push({
+        name: bio.marker,
+        value: valDisplay || bio.mom_raw || String(bio.mom ?? ''),
+        unit: valDisplay ? bio.unit || '' : 'MoM',
+        reference_range: refPart || 'مقدار بیوشیمیایی گزارش‌شده',
+        status: 'نرمال',
+        clinical_significance: 'normal',
+        explanation_fa: `مقدار ${bio.marker} مطابق برگه آزمایش${
+          valDisplay ? ` (${valDisplay}${bio.unit ? ` ${bio.unit}` : ''})` : ''
+        }${momPart ? ` با ${momPart}` : ''} ثبت شده است.`,
+      });
+    }
   }
 
   if (fetalSex) {
@@ -1099,37 +1544,29 @@ function normalizeTrisomyResult(
     });
   }
 
-  const fallbackSummary =
-    highCount > 0
-      ? `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} نتیجه مثبت (${highCount} مورد پرخطر) استخراج شده است. آزمایش غربالگری تشخیص قطعی نیست و لازم است برگه اصلی توسط متخصص زنان یا ژنتیک بررسی شود.`
-      : intermediateCount > 0
-        ? `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} ${intermediateCount} شاخص در محدوده بینابینی (Intermediate) و سایر موارد منفی (کم‌خطر) گزارش شده است. نتیجه غربالگری برآورد ریسک است و تصمیم‌گیری نهایی با نظر پزشک معالج انجام می‌شود.`
-        : `در برگه ${job.trisomy_type || 'غربالگری تریزومی'} نتیجه منفی (کم‌خطر) برای تمام شاخص‌های اصلی گزارش شده است. نتیجه غربالگری برآورد ریسک است و تفسیر نهایی با نظر پزشک معالج انجام می‌شود.`;
+  const modelFinalResult = parsed.final_result;
+  const summaryFa =
+    modelFinalResult === finalResult && cleanOptionalString(parsed.summary_fa)
+      ? String(parsed.summary_fa).trim()
+      : fixedSummaryFa(finalResult);
 
   return {
-    test_type:
-      parsed.test_type ||
-      job.trisomy_type ||
-      'غربالگری بارداری و تریزومی',
+    test_type: testType,
     suggested_category: 'غربالگری بارداری و تریزومی',
-    test_categories: Array.isArray(parsed.test_categories)
-      ? parsed.test_categories.filter(Boolean).map(String)
-      : ['غربالگری تریزومی'],
-    summary_fa: parsed.summary_fa?.trim() || fallbackSummary,
+    test_categories:
+      Array.isArray(parsed.test_categories) && parsed.test_categories.length > 0
+        ? parsed.test_categories.filter(Boolean).map(String)
+        : ['غربالگری تریزومی'],
+    summary_fa: summaryFa,
     health_rating: {
       score,
       label,
       reasoning,
     },
     tags,
-    possible_reasons:
-      Array.isArray(parsed.possible_reasons) && parsed.possible_reasons.length > 0
-        ? parsed.possible_reasons.slice(0, 3).map(String)
-        : [
-            'غربالگری غیرتهاجمی ناهنجاری‌های کروموزومی جنین در دوران بارداری',
-            'بررسی ریسک تریزومی‌های ۲۱، ۱۸ و ۱۳ مطابق گزارش آزمایشگاه',
-            'ارزیابی شاخص‌های جنینی جهت پیگیری روتین بارداری زیر نظر پزشک',
-          ],
+    possible_reasons: Array.isArray(parsed.possible_reasons)
+      ? parsed.possible_reasons.slice(0, 3).map(String)
+      : [],
     factors,
     trisomy_details: trisomyDetails,
   };
@@ -1604,15 +2041,20 @@ async function executeAiAnalysisPhase(
         title: job.title,
         trisomyType: job.trisomy_type,
         ocrText: combinedOcrText,
+        highRiskCutoff: settings.trisomyHighRiskCutoff,
       }
     );
     const rawTrisomyJson = (await callOpenAiJsonCompletion(
       trisomyPrompt,
       settings,
-      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Never put unescaped double quotes (") inside JSON string values; use «...» or single quotes instead. Do not diagnose or add overall scores.',
+      'You are a strict prenatal screening data-extraction assistant. Return ONLY valid JSON matching the requested schema. Never put unescaped double quotes (") inside JSON string values; use «...» or single quotes instead. Do not diagnose or invent values.',
       jobId
     )) as RawTrisomyJson;
-    aiResult = normalizeTrisomyResult(rawTrisomyJson, job);
+    aiResult = normalizeTrisomyResult(
+      rawTrisomyJson,
+      job,
+      settings.trisomyHighRiskCutoff
+    );
   } else {
     const generalPrompt = renderGeneralPromptTemplate(
       settings.generalPrompt,

@@ -27,6 +27,8 @@ import type {
   FactorStatus,
   HealthLabel,
   TrisomyRiskCategory,
+  TrisomyRiskSource,
+  TrisomyScreeningMethod,
 } from '../types/lab';
 import {
   filterApplicableUnreadableFields,
@@ -133,13 +135,34 @@ function getTrisomyRiskBadge(risk: TrisomyRiskCategory): {
   };
 }
 
+function formatScreeningMethodLabel(method?: TrisomyScreeningMethod): string | null {
+  if (method === 'cfdna') return 'غربالگری NIPT / cfDNA';
+  if (method === 'combined_first_trimester') {
+    return 'غربالگری ترکیبی سه‌ماهه اول (Combined / FMF)';
+  }
+  if (method === 'quad_marker') return 'کواد مارکر سه‌ماهه دوم (Quad Marker)';
+  if (method === 'other') return 'غربالگری بارداری و تریزومی';
+  return null;
+}
+
+function formatRiskSourceLabel(source?: TrisomyRiskSource): string | null {
+  if (source === 'lab_label') return 'برچسب آزمایشگاه';
+  if (source === 'numeric_cutoff') return 'آستانه عددی';
+  if (source === 'not_reported') return 'ثبت‌نشده';
+  return null;
+}
+
 function formatFactorDisplayValue(
   factor: { name: string; value: string; status: string },
   isTrisomy: boolean
 ): { text: string; isPersian: boolean } {
   const raw = String(factor.value ?? '').trim();
   const hasVerdict =
-    raw.includes('منفی') || raw.includes('مثبت') || raw.includes('نامشخص');
+    raw.includes('منفی') ||
+    raw.includes('مثبت') ||
+    raw.includes('خطر متوسط') ||
+    raw.includes('بینابینی') ||
+    raw.includes('نامشخص');
 
   if (!isTrisomy || hasVerdict) {
     return { text: raw, isPersian: /[\u0600-\u06FF]/.test(raw) };
@@ -147,7 +170,7 @@ function formatFactorDisplayValue(
 
   const lowerName = factor.name.toLowerCase();
   const isQuantitativeMeasure =
-    /fetal\s*fraction|cfdna\s*%|کسر\s*جنینی|fetal\s*sex|جنسیت|papp-?a|hcg|mom|crl|nuchal|nt\b|سن\s*بارداری/.test(
+    /fetal\s*fraction|cfdna\s*%|کسر\s*جنینی|fetal\s*sex|جنسیت|papp-?a|hcg|afp|ue3|inhibin|mom|crl|nuchal|nt\b|سن\s*بارداری/.test(
       lowerName
     );
   if (isQuantitativeMeasure) {
@@ -220,6 +243,7 @@ export function ResultDetailScreen({
     testType: ai?.test_type,
     trisomyType: job.trisomy_type,
     fetalFractionPercent: ai?.trisomy_details?.fetal_fraction_percent,
+    screeningMethod: ai?.trisomy_details?.screening_method,
   });
 
   const trisomyMainResults = useMemo(
@@ -260,6 +284,7 @@ export function ResultDetailScreen({
         testType: ai?.test_type,
         trisomyType: job.trisomy_type,
         fetalFractionPercent: td.fetal_fraction_percent,
+        screeningMethod: td.screening_method,
         resolvedConditions,
       }
     );
@@ -601,6 +626,22 @@ export function ResultDetailScreen({
 
                   {ai.trisomy_details && (
                     <div className="mt-4 w-full space-y-2 border-t border-slate-900/10 pt-3 text-xs text-slate-600">
+                      {formatScreeningMethodLabel(ai.trisomy_details.screening_method) && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span>روش غربالگری</span>
+                          <span className="font-semibold text-slate-900 text-left">
+                            {formatScreeningMethodLabel(ai.trisomy_details.screening_method)}
+                          </span>
+                        </div>
+                      )}
+                      {ai.trisomy_details.overall_screening_classification?.raw && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span>برچسب کلی برگه</span>
+                          <span dir="ltr" className="font-semibold text-slate-900">
+                            {ai.trisomy_details.overall_screening_classification.raw}
+                          </span>
+                        </div>
+                      )}
                       {typeof ai.trisomy_details.fetal_fraction_percent === 'number' && (
                         <div className="flex items-center justify-between">
                           <span>کسر جنینی (Fetal Fraction)</span>
@@ -720,13 +761,22 @@ export function ResultDetailScreen({
                   <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                     <Dna className="h-4 w-4 text-teal-700" aria-hidden="true" />
                     <span>
-                      {isNonCfdna
-                        ? `داده‌های ساختاریافته ${job.trisomy_type || 'غربالگری تریزومی'}`
-                        : 'داده‌های ساختاریافته غربالگری تریزومی (cfDNA / NIPT)'}
+                      {formatScreeningMethodLabel(ai.trisomy_details.screening_method) ||
+                        (isNonCfdna
+                          ? `داده‌های ساختاریافته ${job.trisomy_type || 'غربالگری تریزومی'}`
+                          : 'داده‌های ساختاریافته غربالگری تریزومی (cfDNA / NIPT)')}
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                    {ai.trisomy_details.overall_screening_classification?.raw && (
+                      <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-800">
+                        طبقه‌بندی کلی برگه:{' '}
+                        <span dir="ltr">
+                          {ai.trisomy_details.overall_screening_classification.raw}
+                        </span>
+                      </span>
+                    )}
                     {typeof ai.trisomy_details.fetal_fraction_percent === 'number' && (
                       <span
                         className={`rounded-lg px-2.5 py-1 font-semibold tabular-nums ${
@@ -757,6 +807,8 @@ export function ResultDetailScreen({
                     <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
                       {trisomyMainResults.map((item, idx) => {
                         const badge = getTrisomyRiskBadge(resolveTrisomyRowRisk(item));
+                        const sourceLabel = formatRiskSourceLabel(item.risk_category_source);
+                        const adjRisk = item.adjusted_risk_raw || item.numeric_risk;
                         return (
                           <div
                             key={`${item.condition}-${idx}`}
@@ -767,20 +819,39 @@ export function ResultDetailScreen({
                                 {item.condition}
                                 {item.disease_name ? ` — ${item.disease_name}` : ''}
                               </div>
-                              {item.risk_category_raw && (
-                                <div dir="ltr" className="mt-0.5 text-[11px] text-slate-500">
-                                  گزارش آزمایشگاه: {item.risk_category_raw}
-                                </div>
-                              )}
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                                {item.risk_category_raw && (
+                                  <span>
+                                    گزارش آزمایشگاه:{' '}
+                                    <span dir="ltr" className="font-medium text-slate-700">
+                                      {item.risk_category_raw}
+                                    </span>
+                                  </span>
+                                )}
+                                {item.background_risk_raw && (
+                                  <span>
+                                    ریسک پایه:{' '}
+                                    <span dir="ltr" className="tabular-nums">
+                                      {item.background_risk_raw}
+                                    </span>
+                                  </span>
+                                )}
+                                {sourceLabel && (
+                                  <span className="text-slate-400">
+                                    منبع: {sourceLabel}
+                                  </span>
+                                )}
+                              </div>
                             </div>
 
                             <div className="flex items-center gap-2.5 shrink-0">
-                              {item.numeric_risk && (
+                              {adjRisk && (
                                 <span
                                   dir="ltr"
+                                  title="ریسک تعدیل‌شده (Adjusted Risk)"
                                   className="font-semibold text-slate-700 tabular-nums"
                                 >
-                                  {item.numeric_risk}
+                                  {adjRisk}
                                 </span>
                               )}
                               <span
@@ -821,6 +892,147 @@ export function ResultDetailScreen({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {/* Extracted Ultrasound, Biochemistry & Maternal Factors */}
+                {ai.trisomy_details.factors && (
+                  <div className="mt-4 space-y-4">
+                    {ai.trisomy_details.factors.ultrasound &&
+                      (ai.trisomy_details.factors.ultrasound.gestational_age_raw ||
+                        ai.trisomy_details.factors.ultrasound.nt_mm !== null ||
+                        ai.trisomy_details.factors.ultrasound.crl_mm !== null ||
+                        ai.trisomy_details.factors.ultrasound.fetal_heart_rate_bpm !== null ||
+                        (ai.trisomy_details.factors.ultrasound.other?.length ?? 0) > 0) && (
+                        <div className="space-y-2">
+                          <h3 className="text-xs font-semibold text-slate-500">
+                            یافته‌های سونوگرافی درج‌شده در برگه
+                          </h3>
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
+                            {ai.trisomy_details.factors.ultrasound.gestational_age_raw && (
+                              <div className="lab-glass-well rounded-xl px-3 py-2">
+                                <div className="text-[11px] text-slate-500">سن بارداری</div>
+                                <div dir="auto" className="mt-0.5 font-bold text-slate-800 tabular-nums">
+                                  {ai.trisomy_details.factors.ultrasound.gestational_age_raw}
+                                </div>
+                              </div>
+                            )}
+                            {typeof ai.trisomy_details.factors.ultrasound.nt_mm === 'number' && (
+                              <div className="lab-glass-well rounded-xl px-3 py-2">
+                                <div className="text-[11px] text-slate-500">NT</div>
+                                <div dir="ltr" className="mt-0.5 font-bold text-slate-800 tabular-nums">
+                                  {ai.trisomy_details.factors.ultrasound.nt_mm} mm
+                                </div>
+                              </div>
+                            )}
+                            {typeof ai.trisomy_details.factors.ultrasound.crl_mm === 'number' && (
+                              <div className="lab-glass-well rounded-xl px-3 py-2">
+                                <div className="text-[11px] text-slate-500">CRL</div>
+                                <div dir="ltr" className="mt-0.5 font-bold text-slate-800 tabular-nums">
+                                  {ai.trisomy_details.factors.ultrasound.crl_mm} mm
+                                </div>
+                              </div>
+                            )}
+                            {typeof ai.trisomy_details.factors.ultrasound.fetal_heart_rate_bpm ===
+                              'number' && (
+                              <div className="lab-glass-well rounded-xl px-3 py-2">
+                                <div className="text-[11px] text-slate-500">ضربان قلب جنین</div>
+                                <div dir="ltr" className="mt-0.5 font-bold text-slate-800 tabular-nums">
+                                  {ai.trisomy_details.factors.ultrasound.fetal_heart_rate_bpm} bpm
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                          {(ai.trisomy_details.factors.ultrasound.other?.length ?? 0) > 0 && (
+                            <p className="text-[11px] text-slate-600">
+                              سایر موارد سونوگرافی:{' '}
+                              <span dir="auto" className="font-medium text-slate-800">
+                                {ai.trisomy_details.factors.ultrasound.other!.join(' · ')}
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                    {Array.isArray(ai.trisomy_details.factors.biochemistry) &&
+                      ai.trisomy_details.factors.biochemistry.length > 0 && (
+                        <div className="space-y-2">
+                          <h3 className="text-xs font-semibold text-slate-500">
+                            مارکرهای بیوشیمیایی گزارش‌شده
+                          </h3>
+                          <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
+                            {ai.trisomy_details.factors.biochemistry.map((bio, bIdx) => (
+                              <div
+                                key={`${bio.marker}-${bIdx}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                              >
+                                <div>
+                                  <span dir="ltr" className="font-bold text-slate-900">
+                                    {bio.marker}
+                                  </span>
+                                  {bio.reference_range_raw && (
+                                    <span className="mr-2 text-[11px] text-slate-500">
+                                      مرجع: <span dir="ltr">{bio.reference_range_raw}</span>
+                                    </span>
+                                  )}
+                                </div>
+                                <div dir="ltr" className="flex items-center gap-3 tabular-nums">
+                                  {(bio.value_raw || bio.value !== null) && (
+                                    <span className="font-semibold text-slate-800">
+                                      {bio.value_raw ?? bio.value}
+                                      {bio.unit ? ` ${bio.unit}` : ''}
+                                    </span>
+                                  )}
+                                  {(bio.mom_raw || bio.mom !== null) && (
+                                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                                      {bio.mom_raw ?? bio.mom} MoM
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                    {(typeof ai.trisomy_details.factors.maternal?.age_years === 'number' ||
+                      typeof ai.trisomy_details.factors.maternal?.weight_kg === 'number' ||
+                      ai.trisomy_details.factors.calculation_software ||
+                      ai.trisomy_details.factors.risk_basis_note) && (
+                      <div className="lab-glass-well space-y-1.5 rounded-xl px-4 py-3 text-xs text-slate-600">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1">
+                          {typeof ai.trisomy_details.factors.maternal?.age_years === 'number' && (
+                            <span>
+                              سن مادر:{' '}
+                              <strong className="text-slate-800 tabular-nums">
+                                {toPersianDigits(ai.trisomy_details.factors.maternal.age_years)} سال
+                              </strong>
+                            </span>
+                          )}
+                          {typeof ai.trisomy_details.factors.maternal?.weight_kg === 'number' && (
+                            <span>
+                              وزن:{' '}
+                              <strong className="text-slate-800 tabular-nums">
+                                {toPersianDigits(ai.trisomy_details.factors.maternal.weight_kg)} کیلوگرم
+                              </strong>
+                            </span>
+                          )}
+                          {ai.trisomy_details.factors.calculation_software && (
+                            <span>
+                              نرم‌افزار محاسبه:{' '}
+                              <strong dir="ltr" className="text-slate-800">
+                                {ai.trisomy_details.factors.calculation_software}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                        {ai.trisomy_details.factors.risk_basis_note && (
+                          <p dir="auto" className="text-[11px] leading-relaxed text-slate-500">
+                            {ai.trisomy_details.factors.risk_basis_note}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 

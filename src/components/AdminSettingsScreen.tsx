@@ -50,6 +50,7 @@ const GENERAL_PROMPT_PLACEHOLDERS = [
 const TRISOMY_PROMPT_PLACEHOLDERS = [
   { token: '{{TITLE}}', label: 'عنوان آزمایش' },
   { token: '{{TRISOMY_TYPE}}', label: 'نوع غربالگری تریزومی' },
+  { token: '{{HIGH_RISK_CUTOFF}}', label: 'آستانه عددی پرخطر (1:N)' },
   { token: '{{OCR_TEXT}}', label: 'متن OCR گزارش' },
 ];
 
@@ -1311,6 +1312,42 @@ export function AdminSettingsScreen() {
               </div>
             </div>
 
+            {promptTarget === 'trisomy' && (
+              <div className="lab-glass-well mt-4 flex flex-col gap-3 rounded-xl px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="trisomy-cutoff-input"
+                    className="block text-xs font-bold text-slate-800"
+                  >
+                    آستانه عددی پرخطر سیستم (1:N)
+                  </label>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
+                    تنها زمانی اعمال می‌شود که برچسب صریح آزمایشگاه برای یک شاخص چاپ نشده باشد؛ ریسک تعدیل‌شده با مخرج کوچکتر یا مساوی این عدد پرخطر محسوب می‌شود.
+                  </p>
+                </div>
+                <div dir="ltr" className="flex shrink-0 items-center gap-2">
+                  <span className="text-xs font-bold text-slate-500">1 :</span>
+                  <Input
+                    id="trisomy-cutoff-input"
+                    type="number"
+                    min={10}
+                    max={5000}
+                    value={String(settings.trisomyHighRiskCutoff ?? 100)}
+                    onValueChange={(v) => {
+                      const num = Number.parseInt(v, 10);
+                      updateField(
+                        'trisomyHighRiskCutoff',
+                        Number.isFinite(num)
+                          ? Math.max(10, Math.min(5000, num))
+                          : 100
+                      );
+                    }}
+                    className="w-24 text-center tabular-nums"
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Compact Variables Toolbar + Collapsible Schema Reference */}
             <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1359,7 +1396,7 @@ export function AdminSettingsScreen() {
                 </span>
                 <span dir="ltr" className="text-teal-800">
                   {promptTarget === 'trisomy'
-                    ? 'is_cfdna_report, fetal_fraction_percent, fetal_sex, main_results[], additional_results[], unreadable_fields[], notes[], test_type, test_categories[], summary_fa, possible_reasons[]'
+                    ? 'is_screening_report, screening_method, factors.{maternal, ultrasound, biochemistry, cfdna}, overall_screening_classification, items[], final_result, inconclusive, summary_fa, notes[], unreadable_fields[]'
                     : 'suggested_category, test_categories[], clinical_significance, reference_min, reference_max, tags (۵ سطحی)'}
                 </span>
               </div>

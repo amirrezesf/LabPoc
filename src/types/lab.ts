@@ -75,12 +75,90 @@ export type TrisomyRiskCategory =
   | 'intermediate'
   | 'unclear';
 
+export type TrisomyRiskSource = 'lab_label' | 'numeric_cutoff' | 'not_reported';
+
+export type TrisomyScreeningMethod =
+  | 'cfdna'
+  | 'combined_first_trimester'
+  | 'quad_marker'
+  | 'other';
+
+export type TrisomyFinalResult =
+  | 'negative'
+  | 'intermediate_risk'
+  | 'positive'
+  | 'not_specified';
+
+export interface TrisomyMaternalFactors {
+  age_years: number | null;
+  weight_kg: number | null;
+  height_raw?: string | null;
+  race_origin_raw?: string | null;
+  parity?: string | number | null;
+  smoking?: string | boolean | null;
+  diabetes?: string | boolean | null;
+  mother_had_preeclampsia?: string | boolean | null;
+  conception_method?: string | null;
+}
+
+export interface TrisomyUltrasoundFactors {
+  gestational_age_raw: string | null;
+  gestational_weeks: number | null;
+  gestational_days: number | null;
+  dating_method: string | null;
+  crl_mm: number | null;
+  nt_mm: number | null;
+  fetal_heart_rate_bpm: number | null;
+  fetal_heart_activity?: string | null;
+  other?: string[];
+}
+
+export interface TrisomyBiochemistryFactor {
+  marker: string;
+  value_raw: string | null;
+  value: number | null;
+  unit: string | null;
+  mom_raw: string | null;
+  mom: number | null;
+  sample_date?: string | null;
+  equipment?: string | null;
+  reference_range_raw?: string | null;
+}
+
+export interface TrisomyCfdnaFactors {
+  fetal_fraction_raw: string | null;
+  fetal_fraction_percent: number | null;
+  fetal_sex_raw: string | null;
+}
+
+export interface TrisomyExtractedFactors {
+  maternal?: TrisomyMaternalFactors;
+  ultrasound?: TrisomyUltrasoundFactors;
+  biochemistry?: TrisomyBiochemistryFactor[];
+  cfdna?: TrisomyCfdnaFactors;
+  risk_basis_note?: string | null;
+  calculation_software?: string | null;
+  operator?: string | null;
+}
+
+export interface TrisomyOverallClassification {
+  raw: string | null;
+  normalized: 'low_risk' | 'intermediate_risk' | 'high_risk' | 'not_specified';
+  source: 'explicit_report_label' | 'numeric_cutoff' | 'not_reported';
+  scope?: string;
+}
+
 export interface TrisomyMainResult {
   condition: string;
   disease_name: string | null;
+  background_risk_raw?: string | null;
+  adjusted_risk_raw?: string | null;
+  adjusted_risk_denominator?: number | null;
   risk_category_raw: string | null;
+  risk_category_source?: TrisomyRiskSource;
   risk_category: TrisomyRiskCategory;
   numeric_risk: string | null;
+  inconclusive?: boolean;
   explanation_fa?: string | null;
 }
 
@@ -93,8 +171,14 @@ export interface TrisomyAdditionalResult {
 
 export interface TrisomyDetails {
   is_cfdna_report: boolean;
+  is_screening_report?: boolean;
+  screening_method?: TrisomyScreeningMethod;
   fetal_fraction_percent: number | null;
   fetal_sex: 'Female' | 'Male' | null;
+  overall_screening_classification?: TrisomyOverallClassification;
+  final_result?: TrisomyFinalResult;
+  inconclusive?: boolean;
+  factors?: TrisomyExtractedFactors;
   main_results: TrisomyMainResult[];
   additional_results: TrisomyAdditionalResult[];
   unreadable_fields: string[];
@@ -278,6 +362,7 @@ export interface LlmSettings {
   minOcrQuality: number;
   generalPrompt: string;
   trisomyPrompt: string;
+  trisomyHighRiskCutoff: number;
   updatedAt: string;
 }
 

@@ -54,11 +54,18 @@ def _render_general_prompt(template: str, job: AnalysisJob, combined_ocr: str) -
     return f"{rendered.strip()}\n\nLAB TEXT:\n{combined_ocr}\n\nReturn only JSON."
 
 
-def _render_trisomy_prompt(template: str, job: AnalysisJob, combined_ocr: str) -> str:
+def _render_trisomy_prompt(
+    template: str,
+    job: AnalysisJob,
+    combined_ocr: str,
+    high_risk_cutoff: int = 100,
+) -> str:
     trisomy_label = (job.trisomy_type or "").strip() or "غربالگری بارداری و تریزومی (cfDNA / NIPT)"
+    cutoff = max(10, min(5000, int(high_risk_cutoff or 100)))
     rendered = (
         template.replace("{{TITLE}}", job.title)
         .replace("{{TRISOMY_TYPE}}", trisomy_label)
+        .replace("{{HIGH_RISK_CUTOFF}}", str(cutoff))
     )
     if "{{OCR_TEXT}}" in rendered:
         return rendered.replace("{{OCR_TEXT}}", combined_ocr)
@@ -457,7 +464,75 @@ def _parse_factors_heuristically_from_ocr(ocr_text: str) -> list[dict[str, Any]]
     return extracted
 
 
-def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool) -> tuple[dict[str, Any], int]:
+def _normalize_trisomy_risk_value(raw: Any) -> str:
+    val = re.sub(r"[_-]+", " ", str(raw or "").strip().lower())
+    if val in (
+        "low risk",
+        "negative",
+        "screen negative",
+        "not detected",
+        "normal",
+        "کم‌خطر",
+        "کم خطر",
+        "منفی",
+    ):
+        return "low_risk"
+    if val in (
+        "high risk",
+        "positive",
+        "screen positive",
+        "detected",
+        "abnormal",
+        "پرخطر",
+        "پر خطر",
+        "مثبت",
+    ):
+        return "high_risk"
+    if val in (
+        "intermediate",
+        "intermediate risk",
+        "borderline",
+        "moderate risk",
+        "medium risk",
+        "بینابینی",
+        "ریسک بینابینی",
+        "خطر متوسط",
+        "مرزی",
+    ):
+        return "intermediate"
+    return "unclear"
+
+
+def _infer_trisomy_risk_from_numeric(
+    numeric_risk: str | None,
+    high_risk_cutoff: int = 100,
+) -> str:
+    if not numeric_risk:
+        return "unclear"
+    cleaned = _normalize_digits(str(numeric_risk)).replace(",", "").strip()
+    match = re.search(r"([<>]=?)?\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)", cleaned)
+    if not match:
+        return "unclear"
+    comparator = match.group(1) or ""
+    try:
+        num = float(match.group(2))
+        denom = float(match.group(3))
+    except Exception:
+        return "unclear"
+    if num <= 0 or denom <= 0:
+        return "unclear"
+    effective_denom = denom / num
+    if comparator.startswith("<") and effective_denom >= high_risk_cutoff:
+        return "low_risk"
+    return "high_risk" if effective_denom <= high_risk_cutoff else "low_risk"
+
+
+def _normalize_ai_result(
+    raw: dict[str, Any],
+    job: AnalysisJob,
+    is_trisomy: bool,
+    high_risk_cutoff: int = 100,
+) -> tuple[dict[str, Any], int]:
     raw_tags = raw.get("tags")
     tag_map: dict[str, str] = {}
     if isinstance(raw_tags, list):
@@ -486,11 +561,74 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
         trisomy_container = (
             raw.get("trisomy_details") if isinstance(raw.get("trisomy_details"), dict) else {}
         )
+        raw_items = raw.get("items") if isinstance(raw.get("items"), list) else None
         raw_main = raw.get("main_results") if isinstance(raw.get("main_results"), list) else trisomy_container.get("main_results")
         raw_add = raw.get("additional_results") if isinstance(raw.get("additional_results"), list) else trisomy_container.get("additional_results")
-        main_results = [
-            r for r in (raw_main or []) if isinstance(r, dict)
-        ] if isinstance(raw_main, list) else []
+
+        main_results: list[dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                cond = str(item.get("name") or "").strip()
+                if not cond:
+                    continue
+                raw_risk = str(item["risk_category_raw"]).strip() if item.get("risk_category_raw") else None
+                adj_raw = str(item["adjusted_risk_raw"]).strip() if item.get("adjusted_risk_raw") else None
+                adj_denom = item.get("adjusted_risk_denominator")
+                item_inconc = bool(item.get("inconclusive"))
+                risk = "unclear"
+                if item_inconc:
+                    explicit = _normalize_trisomy_risk_value(item.get("risk_category"))
+                    risk = explicit if explicit != "unclear" else "unclear"
+                else:
+                    from_raw = _normalize_trisomy_risk_value(raw_risk)
+                    from_cat = _normalize_trisomy_risk_value(item.get("risk_category"))
+                    if from_raw != "unclear":
+                        risk = from_raw
+                    elif from_cat != "unclear":
+                        risk = from_cat
+                    else:
+                        risk_str = adj_raw or (f"1:{adj_denom}" if isinstance(adj_denom, (int, float)) and adj_denom > 0 else None)
+                        risk = _infer_trisomy_risk_from_numeric(risk_str, high_risk_cutoff)
+                source = "not_reported"
+                if _normalize_trisomy_risk_value(raw_risk) != "unclear":
+                    source = "lab_label"
+                elif item.get("risk_category_source") == "lab_label" and risk != "unclear":
+                    source = "lab_label"
+                elif risk != "unclear" and (adj_raw or adj_denom):
+                    source = "numeric_cutoff"
+                main_results.append(
+                    {
+                        "condition": cond,
+                        "disease_name": None,
+                        "background_risk_raw": item.get("background_risk_raw"),
+                        "adjusted_risk_raw": adj_raw,
+                        "adjusted_risk_denominator": adj_denom,
+                        "risk_category_raw": raw_risk,
+                        "risk_category_source": source,
+                        "risk_category": risk,
+                        "numeric_risk": adj_raw,
+                        "inconclusive": item_inconc,
+                        "explanation_fa": str(item.get("explanation_fa") or ""),
+                    }
+                )
+        else:
+            for r in (raw_main or []):
+                if not isinstance(r, dict):
+                    continue
+                row_copy = dict(r)
+                norm_r = _normalize_trisomy_risk_value(row_copy.get("risk_category_raw"))
+                if norm_r == "unclear":
+                    norm_r = _normalize_trisomy_risk_value(row_copy.get("risk_category"))
+                if norm_r == "unclear":
+                    norm_r = _infer_trisomy_risk_from_numeric(
+                        row_copy.get("adjusted_risk_raw") or row_copy.get("numeric_risk"),
+                        high_risk_cutoff,
+                    )
+                row_copy["risk_category"] = norm_r
+                main_results.append(row_copy)
+
         additional_results = [
             r for r in (raw_add or []) if isinstance(r, dict)
         ] if isinstance(raw_add, list) else []
@@ -510,23 +648,53 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
         high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
         intermediate_count = sum(1 for r in all_rows if r.get("risk_category") == "intermediate")
         unclear_count = sum(1 for r in all_rows if r.get("risk_category") == "unclear")
+
+        raw_factors = raw.get("factors") if isinstance(raw.get("factors"), dict) else {}
+        cfdna_obj = raw_factors.get("cfdna") if isinstance(raw_factors.get("cfdna"), dict) else {}
         fetal_frac_raw = (
-            raw.get("fetal_fraction_percent")
-            if raw.get("fetal_fraction_percent") is not None
-            else trisomy_container.get("fetal_fraction_percent")
+            cfdna_obj.get("fetal_fraction_percent")
+            if cfdna_obj.get("fetal_fraction_percent") is not None
+            else (
+                raw.get("fetal_fraction_percent")
+                if raw.get("fetal_fraction_percent") is not None
+                else trisomy_container.get("fetal_fraction_percent")
+            )
         )
         fetal_frac: float | None = None
         if isinstance(fetal_frac_raw, (int, float)):
             fetal_frac = float(fetal_frac_raw)
 
-        if high_count > 0:
+        overall_raw = raw.get("overall_screening_classification")
+        overall_norm = (
+            str(overall_raw.get("normalized") or "")
+            if isinstance(overall_raw, dict)
+            else ""
+        )
+        if not overall_norm and isinstance(overall_raw, dict) and overall_raw.get("raw"):
+            mapped = _normalize_trisomy_risk_value(overall_raw.get("raw"))
+            overall_norm = (
+                "intermediate_risk"
+                if mapped == "intermediate"
+                else mapped
+                if mapped in ("low_risk", "high_risk")
+                else "not_specified"
+            )
+
+        if overall_norm == "high_risk" or high_count > 0:
+            final_result = "positive"
             score, rating_label = 2, "ضعیف"
-        elif intermediate_count > 0:
+        elif overall_norm == "intermediate_risk" or intermediate_count > 0:
+            final_result = "intermediate_risk"
             score, rating_label = 6, "متوسط"
-        elif unclear_count > 0 or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0):
+        elif overall_norm == "low_risk" and not raw.get("inconclusive") and not (fetal_frac is not None and fetal_frac < 4.0):
+            final_result = "negative"
+            score, rating_label = (9 if notes else 10), "عالی"
+        elif unclear_count > 0 or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0) or raw.get("inconclusive"):
+            final_result = "not_specified"
             score, rating_label = 5, "متوسط"
         else:
-            score, rating_label = 10, "عالی"
+            final_result = "negative"
+            score, rating_label = (9 if notes else 10), "عالی"
 
         factors_raw = _extract_raw_factors_list(raw)
         norm_factors: list[dict[str, Any]] = []
@@ -549,7 +717,7 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
                 verdict = (
                     "مثبت (پرخطر)"
                     if risk == "high_risk"
-                    else "بینابینی"
+                    else "خطر متوسط (بینابینی)"
                     if risk == "intermediate"
                     else "منفی (کم‌خطر)"
                     if risk == "low_risk"
@@ -567,12 +735,24 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
                         "name": str(r.get("condition") or ""),
                         "value": verdict,
                         "unit": "",
-                        "reference_range": str(r.get("risk_category_raw") or "Negative / Low risk"),
+                        "reference_range": str(r.get("adjusted_risk_raw") or r.get("risk_category_raw") or "—"),
                         "status": status,
                         "clinical_significance": "major" if risk == "high_risk" else "normal",
                         "explanation_fa": str(r.get("explanation_fa") or ""),
                     }
                 )
+
+        fetal_sex_raw = cfdna_obj.get("fetal_sex_raw") or raw.get("fetal_sex")
+        fetal_sex = (
+            "Female"
+            if str(fetal_sex_raw or "").strip().lower() in ("female", "xx", "دختر")
+            else "Male"
+            if str(fetal_sex_raw or "").strip().lower() in ("male", "xy", "پسر")
+            else None
+        )
+        screening_method = str(raw.get("screening_method") or "").strip().lower()
+        if screening_method not in ("cfdna", "combined_first_trimester", "quad_marker", "other"):
+            screening_method = "cfdna" if not isinstance(raw_items, list) else "other"
 
         existing_hr = raw.get("health_rating") if isinstance(raw.get("health_rating"), dict) else {}
         normalized = {
@@ -591,9 +771,15 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
             "trisomy_details": raw.get("trisomy_details")
             if isinstance(raw.get("trisomy_details"), dict)
             else {
-                "is_cfdna_report": bool(raw.get("is_cfdna_report", True)),
+                "is_cfdna_report": screening_method == "cfdna" or not isinstance(raw_items, list),
+                "is_screening_report": True,
+                "screening_method": screening_method,
                 "fetal_fraction_percent": fetal_frac,
-                "fetal_sex": raw.get("fetal_sex") if raw.get("fetal_sex") in ("Female", "Male") else None,
+                "fetal_sex": fetal_sex,
+                "overall_screening_classification": overall_raw if isinstance(overall_raw, dict) else None,
+                "final_result": final_result,
+                "inconclusive": bool(raw.get("inconclusive")),
+                "factors": raw_factors or None,
                 "main_results": main_results,
                 "additional_results": additional_results,
                 "unreadable_fields": unreadable_fields,
@@ -1349,13 +1535,16 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         api_key = env_key_value or settings.LLM_API_KEY
         timeout_sec = max(15, min(300, int(active_config.timeout_seconds if active_config else 90)))
         is_trisomy = job.category == AnalysisJob.Category.TRISOMY_PREGNANCY
+        trisomy_cutoff = int(getattr(active_config, "trisomy_high_risk_cutoff", 100) or 100) if active_config else 100
         if is_trisomy:
             prompt_template = (
                 active_config.trisomy_prompt
                 if active_config and active_config.trisomy_prompt.strip()
                 else DEFAULT_TRISOMY_PROMPT
             )
-            rendered_prompt = _render_trisomy_prompt(prompt_template, job, combined_ocr)
+            rendered_prompt = _render_trisomy_prompt(
+                prompt_template, job, combined_ocr, trisomy_cutoff
+            )
         else:
             prompt_template = (
                 active_config.general_prompt
@@ -1705,7 +1894,9 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                     http_client.close()
                 except Exception:
                     pass
-        normalized_result, score = _normalize_ai_result(result_json, job, is_trisomy)
+        normalized_result, score = _normalize_ai_result(
+            result_json, job, is_trisomy, trisomy_cutoff
+        )
         recovery_method: str | None = None
 
         # Second-pass focused factor recovery if primary LLM output missed the factors array

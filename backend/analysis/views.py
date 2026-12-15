@@ -639,6 +639,9 @@ def user_grant_credits(request, user_id: str):
 def _get_or_create_settings_config() -> LlmPromptConfig:
     cfg = LlmPromptConfig.objects.filter(is_active=True).order_by("-updated_at").first()
     if cfg:
+        if "is_cfdna_report" in (cfg.trisomy_prompt or ""):
+            cfg.trisomy_prompt = DEFAULT_TRISOMY_PROMPT
+            cfg.save(update_fields=["trisomy_prompt", "updated_at"])
         return cfg
 
     env_base_url = os.getenv("LLM_BASE_URL", "").strip()
@@ -710,6 +713,7 @@ def _serialize_settings(cfg: LlmPromptConfig) -> dict:
         "minOcrQuality": cfg.min_ocr_quality,
         "generalPrompt": cfg.general_prompt,
         "trisomyPrompt": cfg.trisomy_prompt,
+        "trisomyHighRiskCutoff": cfg.trisomy_high_risk_cutoff or 100,
         "updatedAt": cfg.updated_at.isoformat(),
     }
 
@@ -867,6 +871,10 @@ def settings_config(request):
             cfg.general_prompt = patch["generalPrompt"]
         if isinstance(patch.get("trisomyPrompt"), str) and patch["trisomyPrompt"].strip():
             cfg.trisomy_prompt = patch["trisomyPrompt"]
+        if isinstance(patch.get("trisomyHighRiskCutoff"), (int, float)):
+            cfg.trisomy_high_risk_cutoff = max(
+                10, min(5000, int(round(float(patch["trisomyHighRiskCutoff"]))))
+            )
 
         cfg.save()
         return Response(_settings_response_payload(cfg))

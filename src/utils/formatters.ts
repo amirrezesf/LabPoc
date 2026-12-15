@@ -182,6 +182,7 @@ export function normalizeTrisomyRiskString(raw: unknown): TrisomyRiskCategory {
     val === 'medium risk' ||
     val === 'بینابینی' ||
     val === 'ریسک بینابینی' ||
+    val === 'خطر متوسط' ||
     val === 'مرزی'
   ) {
     return 'intermediate';
@@ -190,7 +191,8 @@ export function normalizeTrisomyRiskString(raw: unknown): TrisomyRiskCategory {
 }
 
 export function inferRiskFromNumericRisk(
-  numericRisk: string | null | undefined
+  numericRisk: string | null | undefined,
+  highRiskCutoff?: number
 ): TrisomyRiskCategory {
   if (!numericRisk) return 'unclear';
   const normalized = String(numericRisk)
@@ -209,8 +211,15 @@ export function inferRiskFromNumericRisk(
   }
 
   const effectiveDenom = denom / num;
-  // Standard FMF / prenatal screening cutoffs:
-  // <= 1:250 -> High risk; 1:251..1:1000 -> Intermediate; < 1:1000 -> Low risk
+  if (typeof highRiskCutoff === 'number' && Number.isFinite(highRiskCutoff) && highRiskCutoff > 0) {
+    if (comparator.startsWith('<') && effectiveDenom >= highRiskCutoff) {
+      return 'low_risk';
+    }
+    return effectiveDenom <= highRiskCutoff ? 'high_risk' : 'low_risk';
+  }
+
+  // Standard FMF / prenatal screening fallback when no single cutoff is provided:
+  // <= 1:250 -> High risk; 1:251..1:1000 -> Intermediate; > 1:1000 -> Low risk
   if (comparator.startsWith('<') && effectiveDenom >= 1000) {
     return 'low_risk';
   }
@@ -219,25 +228,58 @@ export function inferRiskFromNumericRisk(
   return 'high_risk';
 }
 
-export function resolveTrisomyRowRisk(row: {
-  risk_category?: unknown;
-  risk_category_raw?: string | null;
-  numeric_risk?: string | null;
-}): TrisomyRiskCategory {
-  const fromCategory = normalizeTrisomyRiskString(row.risk_category);
-  if (fromCategory !== 'unclear') return fromCategory;
+export function resolveTrisomyRowRisk(
+  row: {
+    risk_category?: unknown;
+    risk_category_raw?: string | null;
+    numeric_risk?: string | null;
+    adjusted_risk_raw?: string | null;
+    adjusted_risk_denominator?: number | null;
+    inconclusive?: boolean;
+  },
+  highRiskCutoff?: number
+): TrisomyRiskCategory {
+  if (row.inconclusive) {
+    const explicit = normalizeTrisomyRiskString(row.risk_category);
+    if (explicit !== 'unclear') return explicit;
+    return 'unclear';
+  }
 
+  // Priority 1: Explicit lab label or normalized category
   const fromRaw = normalizeTrisomyRiskString(row.risk_category_raw);
   if (fromRaw !== 'unclear') return fromRaw;
 
-  return inferRiskFromNumericRisk(row.numeric_risk);
+  const fromCategory = normalizeTrisomyRiskString(row.risk_category);
+  if (fromCategory !== 'unclear') return fromCategory;
+
+  // Priority 2: Numeric adjusted risk ratio (never background risk)
+  const riskStr =
+    row.adjusted_risk_raw ||
+    row.numeric_risk ||
+    (typeof row.adjusted_risk_denominator === 'number' &&
+    Number.isFinite(row.adjusted_risk_denominator) &&
+    row.adjusted_risk_denominator > 0
+      ? `1:${row.adjusted_risk_denominator}`
+      : null);
+
+  return inferRiskFromNumericRisk(riskStr, highRiskCutoff);
 }
 
 export function isNonCfdnaScreeningReport(params: {
   testType?: string | null;
   trisomyType?: string | null;
   fetalFractionPercent?: number | null;
+  screeningMethod?: string | null;
 }): boolean {
+  if (params.screeningMethod === 'cfdna') {
+    return false;
+  }
+  if (
+    params.screeningMethod === 'combined_first_trimester' ||
+    params.screeningMethod === 'quad_marker'
+  ) {
+    return true;
+  }
   if (params.fetalFractionPercent !== null && params.fetalFractionPercent !== undefined) {
     return false;
   }
@@ -256,6 +298,7 @@ export function filterApplicableUnreadableFields(
     testType?: string | null;
     trisomyType?: string | null;
     fetalFractionPercent?: number | null;
+    screeningMethod?: string | null;
     resolvedConditions?: Set<string>;
   }
 ): string[] {
@@ -311,7 +354,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
   let negativeCount = 0;
   let unclearCount = 0;
 
-  if (details && allRows.length > 0) {
+  if (details) {
     const resolvedConditions = new Set<string>();
     const resolvedRisks: TrisomyRiskCategory[] = [];
 
@@ -340,16 +383,34 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
         testType: job.ai_result?.test_type,
         trisomyType: job.trisomy_type,
         fetalFractionPercent: details.fetal_fraction_percent,
+        screeningMethod: details.screening_method,
         resolvedConditions,
       }
     );
     const hasUnreadable = applicableUnreadable.length > 0;
 
-    if (positiveCount > 0) {
+    // Respect explicit top-level overall classification / final_result first
+    const overallNorm = details.overall_screening_classification?.normalized;
+    const finalRes = details.final_result;
+
+    if (finalRes === 'positive' || overallNorm === 'high_risk' || positiveCount > 0) {
       status = 'positive';
-    } else if (intermediateCount > 0) {
+    } else if (
+      finalRes === 'intermediate_risk' ||
+      overallNorm === 'intermediate_risk' ||
+      intermediateCount > 0
+    ) {
       status = 'intermediate';
-    } else if (unclearCount > 0 || hasUnreadable || lowFetalFraction) {
+    } else if (finalRes === 'negative' || overallNorm === 'low_risk') {
+      status = details.inconclusive || lowFetalFraction ? 'unclear' : 'negative';
+    } else if (
+      finalRes === 'not_specified' ||
+      details.inconclusive ||
+      allRows.length === 0 ||
+      unclearCount > 0 ||
+      hasUnreadable ||
+      lowFetalFraction
+    ) {
       status = 'unclear';
     } else {
       status = 'negative';
