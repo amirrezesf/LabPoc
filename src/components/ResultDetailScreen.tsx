@@ -323,6 +323,16 @@ export function ResultDetailScreen({
     const aiAny = ai as unknown as Record<string, unknown> | null | undefined;
     let rawList: unknown[] = Array.isArray(ai?.factors) ? ai.factors : [];
 
+    const prenatalSchemaKeys = new Set([
+      'maternal',
+      'ultrasound',
+      'biochemistry',
+      'cfdna',
+      'risk_basis_note',
+      'calculation_software',
+      'operator',
+    ]);
+
     if (rawList.length === 0 && aiAny && typeof aiAny === 'object') {
       const containers: Record<string, unknown>[] = [aiAny];
       for (const wk of ['result', 'data', 'analysis', 'report', 'output']) {
@@ -386,7 +396,16 @@ export function ResultDetailScreen({
             break;
           }
           if (val && typeof val === 'object' && !Array.isArray(val)) {
-            const entries = Object.entries(val as Record<string, unknown>);
+            const valObj = val as Record<string, unknown>;
+            if (
+              'maternal' in valObj ||
+              'ultrasound' in valObj ||
+              'biochemistry' in valObj ||
+              'cfdna' in valObj
+            ) {
+              continue;
+            }
+            const entries = Object.entries(valObj);
             if (entries.length > 0) {
               rawList = entries.map(([nameKey, entryVal]) =>
                 entryVal && typeof entryVal === 'object'
@@ -402,7 +421,7 @@ export function ResultDetailScreen({
     }
 
     if (rawList.length > 0) {
-      return rawList
+      const mapped = rawList
         .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
         .map((f) => ({
           name: String(f.name ?? f.test_name ?? f.factor ?? f.parameter ?? ''),
@@ -421,17 +440,57 @@ export function ResultDetailScreen({
             f.explanation_fa ?? f.explanation ?? f.description_fa ?? ''
           ),
         }))
-        .filter((f) => Boolean(f.name || f.value));
+        .filter((f) => {
+          if (!f.name && !f.value) return false;
+          if (isTrisomy && prenatalSchemaKeys.has(f.name.trim().toLowerCase())) {
+            return false;
+          }
+          return true;
+        });
+
+      if (mapped.length > 0) {
+        return mapped;
+      }
     }
 
-    if (isTrisomy && (trisomyMainResults.length > 0 || trisomyAdditionalResults.length > 0)) {
-      return [...trisomyMainResults, ...trisomyAdditionalResults].map((r) => {
+    if (isTrisomy && ai?.trisomy_details) {
+      const td = ai.trisomy_details;
+      const rebuilt: Array<{
+        name: string;
+        value: string;
+        unit: string;
+        reference_range: string;
+        reference_min: number | undefined;
+        reference_max: number | undefined;
+        status: FactorStatus;
+        clinical_significance: string | undefined;
+        explanation_fa: string;
+      }> = [];
+
+      if (typeof td.fetal_fraction_percent === 'number') {
+        const lowFf = td.fetal_fraction_percent < 4;
+        rebuilt.push({
+          name: 'Fetal Fraction (cfDNA)',
+          value: String(td.fetal_fraction_percent),
+          unit: '%',
+          reference_range: '>= 4.0 %',
+          reference_min: 4.0,
+          reference_max: 100,
+          status: lowFf ? 'پایین' : 'نرمال',
+          clinical_significance: lowFf ? 'mild' : 'normal',
+          explanation_fa: lowFf
+            ? 'درصد DNA آزاد جنینی کمتر از ۴ درصد گزارش شده است.'
+            : 'درصد DNA آزاد جنینی گزارش‌شده در برگه آزمایش.',
+        });
+      }
+
+      for (const r of [...trisomyMainResults, ...trisomyAdditionalResults]) {
         const risk = resolveTrisomyRowRisk(r);
         const verdict =
           risk === 'high_risk'
             ? 'مثبت (پرخطر)'
             : risk === 'intermediate'
-              ? 'بینابینی'
+              ? 'خطر متوسط (بینابینی)'
               : risk === 'low_risk'
                 ? 'منفی (کم‌خطر)'
                 : 'نامشخص';
@@ -441,18 +500,78 @@ export function ResultDetailScreen({
             : risk === 'intermediate' || risk === 'unclear'
               ? 'ناشناخت'
               : 'نرمال';
-        return {
+        const mainItem = r as { adjusted_risk_raw?: string | null; background_risk_raw?: string | null; numeric_risk?: string | null };
+        const refParts = [
+          mainItem.adjusted_risk_raw || mainItem.numeric_risk
+            ? `ریسک تعدیل‌شده: ${mainItem.adjusted_risk_raw || mainItem.numeric_risk}`
+            : '',
+          mainItem.background_risk_raw ? `ریسک پایه: ${mainItem.background_risk_raw}` : '',
+          r.risk_category_raw ? `گزارش برگه: ${r.risk_category_raw}` : '',
+        ].filter(Boolean);
+        rebuilt.push({
           name: String(r.condition || ''),
           value: verdict,
           unit: '',
-          reference_range: String(r.risk_category_raw || 'Negative / Low risk'),
+          reference_range: refParts.join(' · ') || '—',
           reference_min: undefined,
           reference_max: undefined,
           status,
           clinical_significance: risk === 'high_risk' ? 'major' : 'normal',
           explanation_fa: String(r.explanation_fa || ''),
-        };
-      });
+        });
+      }
+
+      if (typeof td.factors?.ultrasound?.nt_mm === 'number') {
+        rebuilt.push({
+          name: 'Nuchal Translucency (NT)',
+          value: String(td.factors.ultrasound.nt_mm),
+          unit: 'mm',
+          reference_range: 'مقدار ثبت‌شده در سونوگرافی',
+          reference_min: undefined,
+          reference_max: undefined,
+          status: 'نرمال',
+          clinical_significance: 'normal',
+          explanation_fa: `اندازه شفافیت پشت گردن جنین (NT) برابر با ${td.factors.ultrasound.nt_mm} میلی‌متر ثبت شده است.`,
+        });
+      }
+      if (typeof td.factors?.ultrasound?.crl_mm === 'number') {
+        rebuilt.push({
+          name: 'Crown-Rump Length (CRL)',
+          value: String(td.factors.ultrasound.crl_mm),
+          unit: 'mm',
+          reference_range: 'مقدار ثبت‌شده در سونوگرافی',
+          reference_min: undefined,
+          reference_max: undefined,
+          status: 'نرمال',
+          clinical_significance: 'normal',
+          explanation_fa: `طول فرق سر تا نشیمنگاه جنین (CRL) برابر با ${td.factors.ultrasound.crl_mm} میلی‌متر ثبت شده است.`,
+        });
+      }
+
+      for (const bio of td.factors?.biochemistry || []) {
+        if (!bio.marker) continue;
+        const valStr = bio.value_raw || (bio.value !== null ? String(bio.value) : '');
+        const momStr = bio.mom_raw
+          ? `MoM: ${bio.mom_raw}`
+          : bio.mom !== null
+            ? `MoM: ${bio.mom}`
+            : '';
+        rebuilt.push({
+          name: bio.marker,
+          value: valStr || bio.mom_raw || String(bio.mom ?? ''),
+          unit: valStr ? bio.unit || '' : 'MoM',
+          reference_range:
+            [momStr, bio.reference_range_raw || ''].filter(Boolean).join(' · ') ||
+            'مقدار بیوشیمیایی گزارش‌شده',
+          reference_min: undefined,
+          reference_max: undefined,
+          status: 'نرمال',
+          clinical_significance: 'normal',
+          explanation_fa: `مقدار ${bio.marker} مطابق برگه آزمایش ثبت شده است.`,
+        });
+      }
+
+      return rebuilt;
     }
 
     return [];
@@ -1197,10 +1316,12 @@ export function ResultDetailScreen({
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-4 shrink-0">
+                          <div className="flex min-w-0 max-w-full items-center gap-4">
                             <div
                               dir={displayVal.isPersian ? 'rtl' : 'ltr'}
-                              className={displayVal.isPersian ? 'text-right' : 'text-left'}
+                              className={`min-w-0 break-words ${
+                                displayVal.isPersian ? 'text-right' : 'text-left'
+                              }`}
                             >
                               <span
                                 className={

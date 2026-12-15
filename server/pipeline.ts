@@ -606,7 +606,19 @@ function extractRawFactorsFromParsed(parsed: unknown): RawFactorDict[] {
         const items = val.filter((x): x is RawFactorDict => Boolean(x && typeof x === 'object'));
         if (items.length > 0) return items;
       } else if (val && typeof val === 'object' && !Array.isArray(val)) {
-        const entries = Object.entries(val as Record<string, unknown>);
+        const valObj = val as Record<string, unknown>;
+        if (
+          key === 'factors' &&
+          ('maternal' in valObj ||
+            'ultrasound' in valObj ||
+            'biochemistry' in valObj ||
+            'cfdna' in valObj ||
+            'risk_basis_note' in valObj ||
+            'calculation_software' in valObj)
+        ) {
+          continue;
+        }
+        const entries = Object.entries(valObj);
         if (entries.length > 0) {
           return entries
             .filter(([, v]) => v !== null && v !== undefined)

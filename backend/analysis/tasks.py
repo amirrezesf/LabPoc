@@ -322,6 +322,18 @@ def _extract_raw_factors_list(raw: dict[str, Any]) -> list[dict[str, Any]]:
                 if dict_items:
                     return dict_items
             if isinstance(val, dict) and len(val) > 0:
+                if key == "factors" and any(
+                    pk in val
+                    for pk in (
+                        "maternal",
+                        "ultrasound",
+                        "biochemistry",
+                        "cfdna",
+                        "risk_basis_note",
+                        "calculation_software",
+                    )
+                ):
+                    continue
                 converted: list[dict[str, Any]] = []
                 for k, v in val.items():
                     if isinstance(v, dict):
@@ -558,6 +570,11 @@ def _normalize_ai_result(
     )
 
     if is_trisomy:
+        if raw.get("is_screening_report") is False or raw.get("is_cfdna_report") is False:
+            raise ValueError(
+                "متن استخراج‌شده مربوط به گزارش معتبر غربالگری بارداری و تریزومی نیست. لطفاً تصویر واضح برگه آزمایش را بارگذاری کنید."
+            )
+
         trisomy_container = (
             raw.get("trisomy_details") if isinstance(raw.get("trisomy_details"), dict) else {}
         )
@@ -696,51 +713,71 @@ def _normalize_ai_result(
             final_result = "negative"
             score, rating_label = (9 if notes else 10), "عالی"
 
-        factors_raw = _extract_raw_factors_list(raw)
-        norm_factors: list[dict[str, Any]] = []
-        if len(factors_raw) > 0:
-            for f in factors_raw:
-                norm_factors.append(
-                    {
-                        "name": str(f.get("name") or f.get("test_name") or ""),
-                        "value": str(f.get("value") if f.get("value") is not None else f.get("result") or ""),
-                        "unit": str(f.get("unit") or ""),
-                        "reference_range": str(f.get("reference_range") or ""),
-                        "status": _normalize_factor_status(f.get("status")),
-                        "clinical_significance": str(f.get("clinical_significance") or "normal"),
-                        "explanation_fa": str(f.get("explanation_fa") or ""),
-                    }
-                )
+        top_inconclusive = (
+            bool(raw.get("inconclusive"))
+            or any(bool(r.get("inconclusive")) for r in main_results)
+            or (final_result == "not_specified" and len(all_rows) == 0)
+        )
+
+        if final_result == "positive":
+            hr_reasoning = (
+                f"نتیجه غربالگری پرخطر است ({high_count} مورد پرخطر)؛ این آزمایش صرفاً غربالگری است و بررسی تخصصی پزشک ضروری است."
+                if high_count > 0
+                else "نتیجه کلی غربالگری پرخطر گزارش شده است؛ بررسی تخصصی پزشک ضروری است."
+            )
+        elif final_result == "intermediate_risk":
+            hr_reasoning = "نتیجه غربالگری در گروه خطر متوسط (Intermediate) قرار دارد؛ مشاوره با پزشک توصیه می‌شود."
+        elif final_result == "not_specified" or top_inconclusive or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0):
+            hr_reasoning = (
+                "کسر جنینی (Fetal Fraction) پایین‌تر از ۴٪ گزارش شده و ممکن است نیازمند بررسی یا نمونه‌گیری مجدد باشد."
+                if (fetal_frac is not None and fetal_frac < 4.0)
+                else "بخشی از اطلاعات برگه نامشخص یا ناقص است و نیاز به مرور مستقیم برگه چاپی با پزشک دارد."
+            )
+        elif notes:
+            hr_reasoning = "نتایج غربالگری کم‌خطر گزارش شده‌اند و یادداشت‌های تکمیلی برگه نیز جهت اطلاع ثبت گردیده است."
         else:
-            for r in all_rows:
-                risk = str(r.get("risk_category") or "unclear")
-                verdict = (
-                    "مثبت (پرخطر)"
-                    if risk == "high_risk"
-                    else "خطر متوسط (بینابینی)"
-                    if risk == "intermediate"
-                    else "منفی (کم‌خطر)"
-                    if risk == "low_risk"
-                    else "نامشخص"
-                )
-                status = (
-                    "بالا"
-                    if risk == "high_risk"
-                    else "ناشناخت"
-                    if risk in ("intermediate", "unclear")
-                    else "نرمال"
-                )
-                norm_factors.append(
-                    {
-                        "name": str(r.get("condition") or ""),
-                        "value": verdict,
-                        "unit": "",
-                        "reference_range": str(r.get("adjusted_risk_raw") or r.get("risk_category_raw") or "—"),
-                        "status": status,
-                        "clinical_significance": "major" if risk == "high_risk" else "normal",
-                        "explanation_fa": str(r.get("explanation_fa") or ""),
-                    }
-                )
+            hr_reasoning = "بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است."
+
+        def _risk_to_health_lbl(rk: str) -> str:
+            if rk == "low_risk":
+                return "عالی"
+            if rk == "high_risk":
+                return "ضعیف"
+            return "متوسط"
+
+        if not tag_map:
+            for row in main_results[:4]:
+                cond_key = str(row.get("condition") or "").strip()
+                if cond_key:
+                    tag_map[cond_key] = _risk_to_health_lbl(str(row.get("risk_category") or "unclear"))
+            if fetal_frac is not None:
+                tag_map["کسر جنینی"] = "متوسط" if fetal_frac < 4.0 else "عالی"
+
+        def _fixed_item_exp(rk: str, src: str, inconc: bool) -> str:
+            if inconc:
+                return "نتیجه‌ی این مورد در گزارش نامشخص یا ناقص است."
+            if src == "lab_label":
+                if rk == "low_risk":
+                    return "آزمایشگاه این مورد را کم‌خطر اعلام کرده است."
+                if rk == "intermediate":
+                    return "آزمایشگاه این مورد را در گروه خطر متوسط قرار داده است."
+                if rk == "high_risk":
+                    return "آزمایشگاه این مورد را پرخطر اعلام کرده است."
+            if src == "numeric_cutoff":
+                if rk == "low_risk":
+                    return "بر اساس ریسک تعدیل‌شده‌ی چاپ‌شده در گزارش و آستانه‌ی عددی تعریف‌شده در سیستم، این مورد کم‌خطر طبقه‌بندی شده است."
+                if rk == "high_risk":
+                    return "بر اساس ریسک تعدیل‌شده‌ی چاپ‌شده در گزارش و آستانه‌ی عددی تعریف‌شده در سیستم، این مورد پرخطر طبقه‌بندی شده است."
+            return "طبقه‌بندی این مورد در گزارش مشخص نشده است."
+
+        def _fixed_summary(fr: str) -> str:
+            if fr == "negative":
+                return "بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری کم‌خطر ارزیابی شده است. این نتیجه جایگزین نظر پزشک نیست."
+            if fr == "intermediate_risk":
+                return "بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری در گروه خطر متوسط قرار دارد. برای بررسی و تصمیم‌گیری درباره پیگیری‌های لازم با پزشک خود مشورت کنید."
+            if fr == "positive":
+                return "بر اساس اطلاعات گزارش، نتیجه‌ی غربالگری پرخطر ارزیابی شده است. لطفاً با پزشک خود مشورت کنید."
+            return "نتیجه‌ی گزارش مشخص یا کامل نیست و ممکن است نیاز به بررسی یا آزمایش مجدد باشد. لطفاً با پزشک خود مشورت کنید."
 
         fetal_sex_raw = cfdna_obj.get("fetal_sex_raw") or raw.get("fetal_sex")
         fetal_sex = (
@@ -750,20 +787,211 @@ def _normalize_ai_result(
             if str(fetal_sex_raw or "").strip().lower() in ("male", "xy", "پسر")
             else None
         )
+
+        # Build clean, human-readable screening factors (never flatten raw_factors dict!)
+        norm_factors: list[dict[str, Any]] = []
+        if fetal_frac is not None:
+            low_ff = fetal_frac < 4.0
+            norm_factors.append(
+                {
+                    "name": "Fetal Fraction (cfDNA)",
+                    "value": str(round(fetal_frac, 2)),
+                    "unit": "%",
+                    "reference_range": ">= 4.0 %",
+                    "reference_min": 4.0,
+                    "reference_max": 100,
+                    "status": "پایین" if low_ff else "نرمال",
+                    "clinical_significance": "mild" if low_ff else "normal",
+                    "explanation_fa": (
+                        "درصد DNA آزاد جنینی کمتر از ۴ درصد است و در یادداشت‌های گزارش ثبت شده است."
+                        if low_ff
+                        else "درصد DNA آزاد جنینی گزارش‌شده در برگه آزمایش."
+                    ),
+                }
+            )
+
+        for r in main_results:
+            risk = str(r.get("risk_category") or "unclear")
+            verdict = (
+                "مثبت (پرخطر)"
+                if risk == "high_risk"
+                else "خطر متوسط (بینابینی)"
+                if risk == "intermediate"
+                else "منفی (کم‌خطر)"
+                if risk == "low_risk"
+                else "نامشخص"
+            )
+            status = (
+                "بالا"
+                if risk == "high_risk"
+                else "ناشناخت"
+                if risk in ("intermediate", "unclear")
+                else "نرمال"
+            )
+            ref_parts = [
+                f"ریسک تعدیل‌شده: {r['adjusted_risk_raw']}" if r.get("adjusted_risk_raw") else "",
+                f"ریسک پایه: {r['background_risk_raw']}" if r.get("background_risk_raw") else "",
+                f"گزارش برگه: {r['risk_category_raw']}" if r.get("risk_category_raw") else "",
+            ]
+            ref_str = " · ".join(p for p in ref_parts if p) or "—"
+            norm_factors.append(
+                {
+                    "name": str(r.get("condition") or ""),
+                    "value": verdict,
+                    "unit": "",
+                    "reference_range": ref_str,
+                    "status": status,
+                    "clinical_significance": (
+                        "major"
+                        if risk == "high_risk"
+                        else "borderline"
+                        if risk in ("intermediate", "unclear")
+                        else "normal"
+                    ),
+                    "explanation_fa": str(r.get("explanation_fa") or "").strip()
+                    or _fixed_item_exp(
+                        risk,
+                        str(r.get("risk_category_source") or "not_reported"),
+                        bool(r.get("inconclusive")),
+                    ),
+                }
+            )
+
+        for r in additional_results:
+            risk = str(r.get("risk_category") or "unclear")
+            verdict = (
+                "مثبت (پرخطر)"
+                if risk == "high_risk"
+                else "خطر متوسط (بینابینی)"
+                if risk == "intermediate"
+                else "منفی (کم‌خطر)"
+                if risk == "low_risk"
+                else "نامشخص"
+            )
+            status = (
+                "بالا"
+                if risk == "high_risk"
+                else "ناشناخت"
+                if risk in ("intermediate", "unclear")
+                else "نرمال"
+            )
+            norm_factors.append(
+                {
+                    "name": f"{r.get('condition') or ''} (بررسی تکمیلی)",
+                    "value": verdict,
+                    "unit": "",
+                    "reference_range": str(r.get("risk_category_raw") or "—"),
+                    "status": status,
+                    "clinical_significance": (
+                        "major"
+                        if risk == "high_risk"
+                        else "borderline"
+                        if risk in ("intermediate", "unclear")
+                        else "normal"
+                    ),
+                    "explanation_fa": str(r.get("explanation_fa") or "").strip()
+                    or _fixed_item_exp(risk, "lab_label", False),
+                }
+            )
+
+        us_obj = raw_factors.get("ultrasound") if isinstance(raw_factors.get("ultrasound"), dict) else {}
+        if us_obj.get("nt_mm") is not None:
+            nt_val = us_obj.get("nt_mm")
+            norm_factors.append(
+                {
+                    "name": "Nuchal Translucency (NT)",
+                    "value": str(nt_val),
+                    "unit": "mm",
+                    "reference_range": "مقدار ثبت‌شده در سونوگرافی",
+                    "status": "نرمال",
+                    "clinical_significance": "normal",
+                    "explanation_fa": f"اندازه شفافیت پشت گردن جنین (NT) برابر با {nt_val} میلی‌متر در برگه ثبت شده است.",
+                }
+            )
+        if us_obj.get("crl_mm") is not None:
+            crl_val = us_obj.get("crl_mm")
+            norm_factors.append(
+                {
+                    "name": "Crown-Rump Length (CRL)",
+                    "value": str(crl_val),
+                    "unit": "mm",
+                    "reference_range": "مقدار ثبت‌شده در سونوگرافی",
+                    "status": "نرمال",
+                    "clinical_significance": "normal",
+                    "explanation_fa": f"طول فرق سر تا نشیمنگاه جنین (CRL) برابر با {crl_val} میلی‌متر در برگه ثبت شده است.",
+                }
+            )
+
+        biochem_list = raw_factors.get("biochemistry") if isinstance(raw_factors.get("biochemistry"), list) else []
+        for bio in biochem_list:
+            if not isinstance(bio, dict):
+                continue
+            marker_name = str(bio.get("marker") or "").strip()
+            if not marker_name:
+                continue
+            val_display = str(bio.get("value_raw") or (bio["value"] if bio.get("value") is not None else "")).strip()
+            unit_str = str(bio.get("unit") or "").strip()
+            mom_part = (
+                f"MoM: {bio['mom_raw']}"
+                if bio.get("mom_raw")
+                else (f"MoM: {bio['mom']}" if bio.get("mom") is not None else "")
+            )
+            ref_part = " · ".join(
+                p for p in [mom_part, str(bio.get("reference_range_raw") or "").strip()] if p
+            )
+            if val_display or mom_part:
+                norm_factors.append(
+                    {
+                        "name": marker_name,
+                        "value": val_display or str(bio.get("mom_raw") or bio.get("mom") or ""),
+                        "unit": unit_str if val_display else "MoM",
+                        "reference_range": ref_part or "مقدار بیوشیمیایی گزارش‌شده",
+                        "status": "نرمال",
+                        "clinical_significance": "normal",
+                        "explanation_fa": (
+                            f"مقدار {marker_name} مطابق برگه آزمایش"
+                            + (f" ({val_display}{(' ' + unit_str) if unit_str else ''})" if val_display else "")
+                            + (f" با {mom_part}" if mom_part else "")
+                            + " ثبت شده است."
+                        ),
+                    }
+                )
+
+        if fetal_sex:
+            norm_factors.append(
+                {
+                    "name": "Fetal Sex (جنسیت جنین)",
+                    "value": "Female (دختر)" if fetal_sex == "Female" else "Male (پسر)",
+                    "unit": "",
+                    "reference_range": "گزارش برگه",
+                    "status": "نرمال",
+                    "clinical_significance": "normal",
+                    "explanation_fa": f"جنسیت درج‌شده در گزارش برگه آزمایش «{'دختر' if fetal_sex == 'Female' else 'پسر'}» است.",
+                }
+            )
+
         screening_method = str(raw.get("screening_method") or "").strip().lower()
         if screening_method not in ("cfdna", "combined_first_trimester", "quad_marker", "other"):
             screening_method = "cfdna" if not isinstance(raw_items, list) else "other"
+
+        model_final_result = raw.get("final_result")
+        raw_summary = str(raw.get("summary_fa") or "").strip()
+        summary_fa = (
+            raw_summary
+            if (model_final_result == final_result and raw_summary)
+            else _fixed_summary(final_result)
+        )
 
         existing_hr = raw.get("health_rating") if isinstance(raw.get("health_rating"), dict) else {}
         normalized = {
             "test_type": str(raw.get("test_type") or job.trisomy_type or "غربالگری بارداری و تریزومی"),
             "suggested_category": "غربالگری بارداری و تریزومی",
             "test_categories": test_categories or ["غربالگری تریزومی"],
-            "summary_fa": str(raw.get("summary_fa") or ""),
+            "summary_fa": summary_fa,
             "health_rating": {
                 "score": score,
                 "label": rating_label,
-                "reasoning": str(existing_hr.get("reasoning_fa") or existing_hr.get("reasoning") or ""),
+                "reasoning": str(existing_hr.get("reasoning_fa") or existing_hr.get("reasoning") or hr_reasoning),
             },
             "tags": tag_map,
             "possible_reasons": possible_reasons,
@@ -778,7 +1006,7 @@ def _normalize_ai_result(
                 "fetal_sex": fetal_sex,
                 "overall_screening_classification": overall_raw if isinstance(overall_raw, dict) else None,
                 "final_result": final_result,
-                "inconclusive": bool(raw.get("inconclusive")),
+                "inconclusive": top_inconclusive,
                 "factors": raw_factors or None,
                 "main_results": main_results,
                 "additional_results": additional_results,
