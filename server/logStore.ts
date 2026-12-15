@@ -24,6 +24,16 @@ const SAFE_KEY_NAMES = new Set([
   'operatorenvconfigured',
   'envvarname',
   'envvar',
+  'maxtokens',
+  'max_tokens',
+  'prompttokens',
+  'prompt_tokens',
+  'completiontokens',
+  'completion_tokens',
+  'totaltokens',
+  'total_tokens',
+  'reasoningtokens',
+  'reasoning_tokens',
 ]);
 
 const SENSITIVE_KEY_SUBSTRINGS = [

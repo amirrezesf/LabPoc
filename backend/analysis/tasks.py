@@ -142,6 +142,11 @@ def _extract_text_from_message_content(content: Any) -> str:
 
 def _strip_think_and_fences(raw: str) -> str:
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    lower_cleaned = cleaned.lower()
+    if "</think>" in lower_cleaned:
+        idx = lower_cleaned.rfind("</think>")
+        if idx != -1:
+            cleaned = cleaned[idx + len("</think>") :].strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
     if fence_match and fence_match.group(1):
         return fence_match.group(1).strip()
@@ -170,16 +175,58 @@ def _parse_llm_json_response(raw_text: str) -> dict[str, Any]:
     raise ValueError("پاسخ مدل در قالب JSON معتبر نیست.")
 
 
-def _extract_completion_json(completion: Any, job_id: str) -> tuple[dict[str, Any] | None, str]:
+def _extract_completion_usage(completion: Any) -> dict[str, int]:
+    usage = getattr(completion, "usage", None)
+    if usage is None:
+        return {}
+    out: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = getattr(usage, key, None)
+        if val is None and isinstance(usage, dict):
+            val = usage.get(key)
+        if isinstance(val, (int, float)):
+            out[key] = int(val)
+    details = getattr(usage, "completion_tokens_details", None)
+    if details is None and isinstance(usage, dict):
+        details = usage.get("completion_tokens_details")
+    if details is not None:
+        r_tokens = getattr(details, "reasoning_tokens", None)
+        if r_tokens is None and isinstance(details, dict):
+            r_tokens = details.get("reasoning_tokens")
+        if isinstance(r_tokens, (int, float)):
+            out["reasoning_tokens"] = int(r_tokens)
+    return out
+
+
+def _resolve_llm_max_tokens() -> int:
+    raw = os.getenv("LLM_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 8192
+
+
+def _extract_completion_json(
+    completion: Any, job_id: str
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    usage_meta = _extract_completion_usage(completion)
     choices = getattr(completion, "choices", None) or []
     if not choices:
-        return None, "پاسخ مدل فاقد choices بود."
+        return None, "پاسخ مدل فاقد choices بود.", {"usage": usage_meta}
 
     choice = choices[0]
     finish_reason = getattr(choice, "finish_reason", None)
     message = getattr(choice, "message", None)
     if message is None:
-        return None, f"پاسخ مدل فاقد message بود (finish_reason={finish_reason})."
+        return (
+            None,
+            f"پاسخ مدل فاقد message بود (finish_reason={finish_reason}).",
+            {"finish_reason": finish_reason, "usage": usage_meta},
+        )
 
     refusal = getattr(message, "refusal", None)
     raw_content = getattr(message, "content", None)
@@ -193,33 +240,66 @@ def _extract_completion_json(completion: Any, job_id: str) -> tuple[dict[str, An
         or (extra.get("reasoning") if isinstance(extra, dict) else None)
         or ""
     )
+    reasoning_str = reasoning_text if isinstance(reasoning_text, str) else ""
+
+    meta: dict[str, Any] = {
+        "finish_reason": finish_reason,
+        "content_type": type(raw_content).__name__,
+        "content_chars": len(text_content),
+        "reasoning_chars": len(reasoning_str),
+        "has_refusal": bool(refusal),
+        "usage": usage_meta,
+    }
+    if text_content:
+        meta["content_preview"] = text_content[:350]
+    if reasoning_str.strip():
+        meta["reasoning_preview"] = reasoning_str.strip()[:450]
 
     logger.info(
-        "[job=%s] LLM choice meta -> finish_reason=%s content_type=%s content_chars=%d reasoning_chars=%d has_refusal=%s",
+        "[job=%s] LLM choice meta -> finish_reason=%s content_type=%s content_chars=%d reasoning_chars=%d has_refusal=%s usage=%s",
         job_id,
         finish_reason,
-        type(raw_content).__name__,
-        len(text_content),
-        len(reasoning_text) if isinstance(reasoning_text, str) else 0,
-        bool(refusal),
+        meta["content_type"],
+        meta["content_chars"],
+        meta["reasoning_chars"],
+        meta["has_refusal"],
+        usage_meta,
     )
 
     if text_content:
-        return _parse_llm_json_response(text_content), ""
-
-    if isinstance(reasoning_text, str) and reasoning_text.strip():
         try:
-            return _parse_llm_json_response(reasoning_text), ""
+            return _parse_llm_json_response(text_content), "", meta
+        except ValueError as parse_err:
+            if reasoning_str.strip():
+                try:
+                    return _parse_llm_json_response(reasoning_str), "", meta
+                except Exception:
+                    pass
+            if finish_reason == "length":
+                return (
+                    None,
+                    "خروجی مدل به دلیل محدودیت طول پاسخ (finish_reason=length) ناتمام ماند و JSON کامل نشد.",
+                    meta,
+                )
+            return None, str(parse_err), meta
+
+    if reasoning_str.strip():
+        try:
+            return _parse_llm_json_response(reasoning_str), "", meta
         except Exception:
             pass
 
     if refusal:
-        return None, f"مدل از پاسخ‌گویی خودداری کرد: {refusal}"
+        return None, f"مدل از پاسخ‌گویی خودداری کرد: {refusal}", meta
     if finish_reason == "length":
-        return None, "خروجی مدل پیش از تکمیل متن به محدودیت طول پاسخ (finish_reason=length) رسید و خالی ماند."
+        return (
+            None,
+            "خروجی مدل پیش از تکمیل متن به محدودیت طول پاسخ (finish_reason=length) رسید و خالی ماند.",
+            meta,
+        )
     if finish_reason == "content_filter":
-        return None, "پاسخ مدل توسط فیلتر ایمنی ارائه‌دهنده مسدود شد (content_filter)."
-    return None, f"مدل هیچ متنی برنگرداند (content=None, finish_reason={finish_reason})."
+        return None, "پاسخ مدل توسط فیلتر ایمنی ارائه‌دهنده مسدود شد (content_filter).", meta
+    return None, f"مدل هیچ متنی برنگرداند (content=None, finish_reason={finish_reason}).", meta
 
 
 def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tuple[dict, Any]:
@@ -468,36 +548,95 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             )
             return cli, http_cli
 
-        def _run_chat_completion(cli: OpenAI):
-            try:
-                return cli.chat.completions.create(
-                    model=model_name,
-                    temperature=temperature,
-                    messages=messages_payload,
-                    response_format={"type": "json_object"},
-                )
-            except APIStatusError as status_exc:
-                if status_exc.status_code == 400 and "response_format" in str(status_exc).lower():
-                    logger.warning(
-                        "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
-                        job_id,
-                        status_exc,
-                    )
-                    return cli.chat.completions.create(
-                        model=model_name,
-                        temperature=temperature,
-                        messages=messages_payload,
-                    )
-                raise
+        initial_max_tokens = _resolve_llm_max_tokens()
+
+        def _run_chat_completion(
+            cli: OpenAI,
+            msgs: list[dict[str, str]],
+            *,
+            max_tokens: int | None,
+            use_response_format: bool = True,
+            disable_thinking: bool = False,
+        ):
+            token_param = "max_tokens"
+            cur_tokens = max_tokens
+            cur_resp_fmt = use_response_format
+            cur_reasoning_effort = "low" if disable_thinking else None
+            cur_extra_body: dict[str, Any] | None = (
+                {"chat_template_kwargs": {"enable_thinking": False}}
+                if disable_thinking
+                else None
+            )
+
+            for _ in range(8):
+                kwargs: dict[str, Any] = {
+                    "model": model_name,
+                    "temperature": temperature,
+                    "messages": msgs,
+                }
+                if cur_tokens is not None:
+                    kwargs[token_param] = cur_tokens
+                if cur_resp_fmt:
+                    kwargs["response_format"] = {"type": "json_object"}
+                if cur_reasoning_effort is not None:
+                    kwargs["reasoning_effort"] = cur_reasoning_effort
+                if cur_extra_body is not None:
+                    kwargs["extra_body"] = cur_extra_body
+
+                try:
+                    return cli.chat.completions.create(**kwargs)
+                except TypeError as type_err:
+                    # Older openai SDK versions may not accept reasoning_effort or extra_body kwargs
+                    err_text = str(type_err)
+                    if "reasoning_effort" in err_text and cur_reasoning_effort is not None:
+                        cur_reasoning_effort = None
+                        continue
+                    if "extra_body" in err_text and cur_extra_body is not None:
+                        cur_extra_body = None
+                        continue
+                    raise
+                except APIStatusError as status_exc:
+                    if status_exc.status_code not in (400, 422):
+                        raise
+                    err_lower = str(status_exc).lower()
+                    if "response_format" in err_lower and cur_resp_fmt:
+                        logger.warning(
+                            "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
+                            job_id,
+                            status_exc,
+                        )
+                        cur_resp_fmt = False
+                        continue
+                    if (
+                        ("reasoning_effort" in err_lower or "chat_template_kwargs" in err_lower or "enable_thinking" in err_lower or "extra" in err_lower)
+                        and (cur_reasoning_effort is not None or cur_extra_body is not None)
+                    ):
+                        cur_reasoning_effort = None
+                        cur_extra_body = None
+                        continue
+                    if "max_completion_tokens" in err_lower and token_param == "max_tokens" and cur_tokens is not None:
+                        token_param = "max_completion_tokens"
+                        continue
+                    if ("max_tokens" in err_lower or "max_completion_tokens" in err_lower or "context" in err_lower) and cur_tokens is not None:
+                        cur_tokens = cur_tokens // 2 if cur_tokens > 4096 else None
+                        continue
+                    raise
+
+            return cli.chat.completions.create(
+                model=model_name,
+                temperature=temperature,
+                messages=msgs,
+            )
 
         logger.info(
-            "[job=%s] Calling LLM -> base_url=%s model=%s api_key_env=%s has_env_key=%s bypass_proxy=%s is_trisomy=%s ocr_chars=%d",
+            "[job=%s] Calling LLM -> base_url=%s model=%s api_key_env=%s has_env_key=%s bypass_proxy=%s max_tokens=%s is_trisomy=%s ocr_chars=%d",
             job_id,
             base_url,
             model_name,
             env_var,
             bool(env_key_value),
             bypass_proxy,
+            initial_max_tokens,
             is_trisomy,
             len(combined_ocr),
         )
@@ -513,6 +652,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                 "hasEnvKey": bool(env_key_value),
                 "usingFallbackKey": not bool(env_key_value),
                 "bypassProxy": bypass_proxy,
+                "max_tokens": initial_max_tokens,
                 "temperature": temperature,
                 "timeoutSeconds": timeout_sec,
                 "isTrisomy": is_trisomy,
@@ -539,7 +679,13 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             try:
                 completion = None
                 try:
-                    completion = _run_chat_completion(client)
+                    completion = _run_chat_completion(
+                        client,
+                        messages_payload,
+                        max_tokens=initial_max_tokens,
+                        use_response_format=True,
+                        disable_thinking=False,
+                    )
                 except APIStatusError as first_err:
                     first_resp = getattr(first_err, "response", None)
                     first_text = ""
@@ -566,9 +712,85 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                             http_client.close()
                         bypass_proxy = True
                         client, http_client = _make_openai_client(True)
-                        completion = _run_chat_completion(client)
+                        completion = _run_chat_completion(
+                            client,
+                            messages_payload,
+                            max_tokens=initial_max_tokens,
+                            use_response_format=True,
+                            disable_thinking=False,
+                        )
                     else:
                         raise
+
+                result_json, empty_err, choice_meta = _extract_completion_json(completion, job_id)
+                if result_json is None:
+                    hit_length_or_thinking = (
+                        choice_meta.get("finish_reason") == "length"
+                        or (choice_meta.get("reasoning_chars") or 0) > 0
+                    )
+                    retry_max_tokens = (
+                        max(initial_max_tokens * 2, 16384)
+                        if choice_meta.get("finish_reason") == "length"
+                        else initial_max_tokens
+                    )
+                    record_system_log(
+                        level="warn",
+                        source="llm",
+                        job_id=str(job_id),
+                        message=f"خروجی اولیه مدل نامعتبر/ناقص بود؛ تلاش مجدد ({empty_err})",
+                        details={
+                            "model": model_name,
+                            "retry_max_tokens": retry_max_tokens,
+                            "disable_thinking": hit_length_or_thinking,
+                            **choice_meta,
+                        },
+                    )
+                    logger.warning(
+                        "[job=%s] Empty/incomplete LLM output (%s); retrying (max_tokens=%s, disable_thinking=%s)",
+                        job_id,
+                        empty_err,
+                        retry_max_tokens,
+                        hit_length_or_thinking,
+                    )
+                    retry_messages = (
+                        [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "detailed thinking off\n/no_think\n"
+                                    "Output ONLY the final valid JSON object immediately. "
+                                    "Do not output chain-of-thought reasoning or <think> blocks."
+                                ),
+                            },
+                            messages_payload[1],
+                        ]
+                        if hit_length_or_thinking
+                        else messages_payload
+                    )
+                    completion = _run_chat_completion(
+                        client,
+                        retry_messages,
+                        max_tokens=retry_max_tokens,
+                        use_response_format=False,
+                        disable_thinking=hit_length_or_thinking,
+                    )
+                    result_json, retry_err, retry_meta = _extract_completion_json(completion, job_id)
+                    if result_json is None:
+                        record_system_log(
+                            level="error",
+                            source="llm",
+                            job_id=str(job_id),
+                            duration_ms=int((time.monotonic() - llm_started) * 1000),
+                            message=f"تلاش مجدد مدل هم خروجی JSON معتبر نداد: {retry_err or empty_err}",
+                            details={
+                                "model": model_name,
+                                "baseUrl": base_url,
+                                "retry_max_tokens": retry_max_tokens,
+                                "disable_thinking": hit_length_or_thinking,
+                                **retry_meta,
+                            },
+                        )
+                        raise ValueError(retry_err or empty_err or "مدل پاسخ معتبری برنگرداند.")
             except APIStatusError as api_err:
                 resp = getattr(api_err, "response", None)
                 resp_text = ""
@@ -629,22 +851,6 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                     traceback_text=tb_module.format_exc(),
                 )
                 raise
-
-            result_json, empty_err = _extract_completion_json(completion, job_id)
-            if result_json is None:
-                logger.warning(
-                    "[job=%s] Empty/null LLM content (%s); retrying once without response_format=json_object",
-                    job_id,
-                    empty_err,
-                )
-                completion = client.chat.completions.create(
-                    model=model_name,
-                    temperature=temperature,
-                    messages=messages_payload,
-                )
-                result_json, retry_err = _extract_completion_json(completion, job_id)
-                if result_json is None:
-                    raise ValueError(retry_err or empty_err or "مدل پاسخ معتبری برنگرداند.")
         finally:
             if http_client is not None:
                 try:

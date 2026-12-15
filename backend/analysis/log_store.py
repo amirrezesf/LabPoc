@@ -39,6 +39,16 @@ SAFE_KEY_NAMES = {
     "keylength",
     "env_var",
     "envvar",
+    "max_tokens",
+    "maxtokens",
+    "prompt_tokens",
+    "prompttokens",
+    "completion_tokens",
+    "completiontokens",
+    "total_tokens",
+    "totaltokens",
+    "reasoning_tokens",
+    "reasoningtokens",
 }
 
 SENSITIVE_KEY_SUBSTRINGS = (
