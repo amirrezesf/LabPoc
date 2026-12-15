@@ -294,21 +294,87 @@ export function ResultDetailScreen({
     [ai]
   );
 
-  const factors = useMemo(
-    () =>
-      Array.isArray(ai?.factors)
-        ? ai.factors.map((f) => ({
-            ...f,
-            name: String(f?.name ?? ''),
-            value: String(f?.value ?? ''),
-            unit: f?.unit ? String(f.unit) : '',
-            reference_range: f?.reference_range ? String(f.reference_range) : '',
-            status: normalizeDisplayFactorStatus(f?.status),
-            explanation_fa: String(f?.explanation_fa ?? ''),
-          }))
-        : [],
-    [ai]
-  );
+  const factors = useMemo(() => {
+    const aiAny = ai as unknown as Record<string, unknown> | null | undefined;
+    let rawList: unknown[] = Array.isArray(ai?.factors) ? ai.factors : [];
+
+    if (rawList.length === 0 && aiAny && typeof aiAny === 'object') {
+      const candidateKeys = [
+        'lab_factors',
+        'test_factors',
+        'parameters',
+        'biomarkers',
+        'results',
+        'test_results',
+        'tests',
+        'items',
+        'analytes',
+      ];
+      for (const k of candidateKeys) {
+        const val = aiAny[k];
+        if (Array.isArray(val) && val.length > 0) {
+          rawList = val;
+          break;
+        }
+      }
+    }
+
+    if (rawList.length > 0) {
+      return rawList
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .map((f) => ({
+          name: String(f.name ?? f.test_name ?? f.factor ?? f.parameter ?? ''),
+          value: String(f.value ?? f.result ?? f.measured_value ?? ''),
+          unit: f.unit ? String(f.unit) : f.units ? String(f.units) : '',
+          reference_range: String(
+            f.reference_range ?? f.normal_range ?? f.ref_range ?? f.range ?? ''
+          ),
+          reference_min: typeof f.reference_min === 'number' ? f.reference_min : undefined,
+          reference_max: typeof f.reference_max === 'number' ? f.reference_max : undefined,
+          status: normalizeDisplayFactorStatus(f.status ?? f.flag ?? f.interpretation),
+          clinical_significance: f.clinical_significance
+            ? String(f.clinical_significance)
+            : undefined,
+          explanation_fa: String(
+            f.explanation_fa ?? f.explanation ?? f.description_fa ?? ''
+          ),
+        }))
+        .filter((f) => Boolean(f.name || f.value));
+    }
+
+    if (isTrisomy && (trisomyMainResults.length > 0 || trisomyAdditionalResults.length > 0)) {
+      return [...trisomyMainResults, ...trisomyAdditionalResults].map((r) => {
+        const risk = resolveTrisomyRowRisk(r);
+        const verdict =
+          risk === 'high_risk'
+            ? 'مثبت (پرخطر)'
+            : risk === 'intermediate'
+              ? 'بینابینی'
+              : risk === 'low_risk'
+                ? 'منفی (کم‌خطر)'
+                : 'نامشخص';
+        const status: FactorStatus =
+          risk === 'high_risk'
+            ? 'بالا'
+            : risk === 'intermediate' || risk === 'unclear'
+              ? 'ناشناخت'
+              : 'نرمال';
+        return {
+          name: String(r.condition || ''),
+          value: verdict,
+          unit: '',
+          reference_range: String(r.risk_category_raw || 'Negative / Low risk'),
+          reference_min: undefined,
+          reference_max: undefined,
+          status,
+          clinical_significance: risk === 'high_risk' ? 'major' : 'normal',
+          explanation_fa: String(r.explanation_fa || ''),
+        };
+      });
+    }
+
+    return [];
+  }, [ai, isTrisomy, trisomyMainResults, trisomyAdditionalResults]);
 
   const abnormalCount = useMemo(
     () =>
@@ -770,9 +836,33 @@ export function ResultDetailScreen({
 
               <div className="mt-4 divide-y divide-slate-900/10">
                 {filteredFactors.length === 0 ? (
-                  <p className="py-8 text-center text-sm text-slate-500">
-                    موردی در این دسته‌بندی وجود ندارد.
-                  </p>
+                  <div className="py-8 text-center">
+                    <p className="text-sm text-slate-500">
+                      {factors.length === 0
+                        ? 'هیچ فاکتور قابل خواندنی از متن OCR این آزمایش استخراج نشده است.'
+                        : 'موردی در این دسته‌بندی وجود ندارد.'}
+                    </p>
+                    {factors.length === 0 && (
+                      <div className="no-print mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                        {onEditOcr && (
+                          <Button
+                            variant="glass"
+                            icon={<FileEdit className="h-3.5 w-3.5" />}
+                            onClick={() => onEditOcr(job)}
+                          >
+                            مشاهده/ویرایش متن OCR و تحلیل مجدد
+                          </Button>
+                        )}
+                        <Button
+                          variant="glass"
+                          icon={<RotateCcw className="h-3.5 w-3.5" />}
+                          onClick={() => onRetry(job.id)}
+                        >
+                          استخراج مجدد OCR و تحلیل
+                        </Button>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   filteredFactors.map((factor, idx) => {
                     const fStyle = getFactorStatusStyle(factor.status);

@@ -234,13 +234,52 @@ def _normalize_factor_status(raw: Any) -> str:
     if clean in ("نرمال", "بالا", "پایین", "ناشناخت"):
         return clean
     lower = clean.lower()
-    if lower == "normal":
+    if lower in ("normal", "within range", "within_range", "ok", "n", "negative"):
         return "نرمال"
-    if lower == "high":
+    if lower in ("high", "elevated", "above", "hi", "h", "+"):
         return "بالا"
-    if lower == "low":
+    if lower in ("low", "reduced", "below", "lo", "l", "-"):
         return "پایین"
     return "ناشناخت"
+
+
+def _extract_raw_factors_list(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    containers: list[dict[str, Any]] = [raw]
+    for wrapper_key in ("result", "data", "analysis", "report", "lab_report"):
+        nested = raw.get(wrapper_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    candidate_keys = (
+        "factors",
+        "lab_factors",
+        "test_factors",
+        "parameters",
+        "biomarkers",
+        "results",
+        "test_results",
+        "tests",
+        "items",
+        "analytes",
+    )
+
+    for container in containers:
+        for key in candidate_keys:
+            val = container.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return [item for item in val if isinstance(item, dict)]
+            if isinstance(val, dict) and len(val) > 0:
+                converted: list[dict[str, Any]] = []
+                for k, v in val.items():
+                    if isinstance(v, dict):
+                        entry = dict(v)
+                        entry.setdefault("name", str(k))
+                        converted.append(entry)
+                    elif v is not None:
+                        converted.append({"name": str(k), "value": str(v)})
+                if converted:
+                    return converted
+    return []
 
 
 def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool) -> tuple[dict[str, Any], int]:
@@ -387,25 +426,55 @@ def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool
     score = max(1, min(10, score))
 
     norm_factors = []
-    if isinstance(raw.get("factors"), list):
-        for f in raw["factors"]:
-            if not isinstance(f, dict):
-                continue
-            item: dict[str, Any] = {
-                "name": str(f.get("name") or ""),
-                "value": str(f.get("value") if f.get("value") is not None else ""),
-                "unit": str(f.get("unit") or ""),
-                "reference_range": str(f.get("reference_range") or ""),
-                "status": _normalize_factor_status(f.get("status")),
-                "explanation_fa": str(f.get("explanation_fa") or ""),
-            }
-            if isinstance(f.get("reference_min"), (int, float)):
-                item["reference_min"] = float(f["reference_min"])
-            if isinstance(f.get("reference_max"), (int, float)):
-                item["reference_max"] = float(f["reference_max"])
-            if f.get("clinical_significance"):
-                item["clinical_significance"] = str(f["clinical_significance"])
-            norm_factors.append(item)
+    raw_factors = _extract_raw_factors_list(raw)
+    for f in raw_factors:
+        name = str(
+            f.get("name")
+            or f.get("test_name")
+            or f.get("factor")
+            or f.get("parameter")
+            or f.get("title")
+            or ""
+        ).strip()
+        raw_val = (
+            f.get("value")
+            if f.get("value") is not None
+            else f.get("result")
+            if f.get("result") is not None
+            else f.get("measured_value")
+        )
+        value = str(raw_val if raw_val is not None else "").strip()
+        if not name and not value:
+            continue
+        item: dict[str, Any] = {
+            "name": name or "فاکتور آزمایش",
+            "value": value,
+            "unit": str(f.get("unit") or f.get("units") or ""),
+            "reference_range": str(
+                f.get("reference_range")
+                or f.get("normal_range")
+                or f.get("ref_range")
+                or f.get("range")
+                or ""
+            ),
+            "status": _normalize_factor_status(
+                f.get("status") or f.get("flag") or f.get("interpretation")
+            ),
+            "explanation_fa": str(
+                f.get("explanation_fa")
+                or f.get("explanation")
+                or f.get("description_fa")
+                or f.get("note_fa")
+                or ""
+            ),
+        }
+        if isinstance(f.get("reference_min"), (int, float)):
+            item["reference_min"] = float(f["reference_min"])
+        if isinstance(f.get("reference_max"), (int, float)):
+            item["reference_max"] = float(f["reference_max"])
+        if f.get("clinical_significance"):
+            item["clinical_significance"] = str(f["clinical_significance"])
+        norm_factors.append(item)
 
     normalized = {
         "test_type": str(raw.get("test_type") or "آزمایش پزشکی"),
@@ -551,7 +620,200 @@ def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tupl
         raise RuntimeError(f"{label} connection error ({req.full_url}): {err.reason}") from err
 
 
-def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | None) -> str:
+def _detect_image_mime_type(raw_bytes: bytes) -> str:
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+        if fmt == "PNG":
+            return "image/png"
+        if fmt == "WEBP":
+            return "image/webp"
+        if fmt in ("JPEG", "JPG"):
+            return "image/jpeg"
+    except Exception:
+        pass
+    return "image/jpeg"
+
+
+def _make_openai_client(base_url: str, api_key: str, timeout_sec: int, force_direct: bool):
+    http_cli = None
+    try:
+        import httpx
+
+        http_timeout = httpx.Timeout(
+            connect=10.0,
+            read=float(timeout_sec),
+            write=30.0,
+            pool=10.0,
+        )
+        http_cli = httpx.Client(trust_env=not force_direct, timeout=http_timeout)
+    except Exception:
+        http_cli = None
+    cli = OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        timeout=float(timeout_sec),
+        max_retries=0,
+        **({"http_client": http_cli} if http_cli is not None else {}),
+    )
+    return cli, http_cli
+
+
+def _run_pytesseract_ocr(raw_bytes: bytes) -> str:
+    logger.info("Running pytesseract OCR fallback (lang=fas+eng)")
+    img = Image.open(io.BytesIO(raw_bytes))
+    try:
+        return pytesseract.image_to_string(img, lang="fas+eng").strip()
+    except Exception as tesseract_err:
+        # Try English-only traineddata if Persian pack (fas) is missing
+        err_lower = str(tesseract_err).lower()
+        if "fas" in err_lower or "failed loading language" in err_lower:
+            logger.warning("Tesseract 'fas' language pack unavailable (%s); retrying with lang='eng'", tesseract_err)
+            return pytesseract.image_to_string(img, lang="eng").strip()
+        raise
+
+
+def _extract_with_vision_llm(
+    raw_bytes: bytes,
+    active_config: LlmPromptConfig | None,
+    job_id: str,
+) -> tuple[str, dict[str, Any]]:
+    base_url = (
+        (active_config.base_url if active_config and active_config.base_url else settings.LLM_BASE_URL)
+        or ""
+    ).strip()
+    if not base_url:
+        raise RuntimeError("آدرس سرور مدل (Base URL) برای OCR هوشمند تنظیم نشده است.")
+
+    ocr_model = (
+        (active_config.ocr_model if active_config and active_config.ocr_model else "")
+        or (active_config.model_name if active_config and active_config.model_name else "")
+        or settings.LLM_MODEL
+    ).strip()
+    env_var = (active_config.api_key_env_var if active_config and active_config.api_key_env_var else "LLM_API_KEY")
+    env_key_value = os.getenv(env_var, "").strip()
+    api_key = env_key_value or settings.LLM_API_KEY
+    timeout_sec = max(15, min(300, int(active_config.timeout_seconds if active_config else 90)))
+    bypass_proxy = should_bypass_proxy(base_url)
+
+    mime_type = _detect_image_mime_type(raw_bytes)
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    data_uri = f"data:{mime_type};base64,{b64}"
+    max_tokens = min(_resolve_llm_max_tokens(), 4096)
+
+    vision_messages = [
+        {
+            "role": "system",
+            "content": (
+                "detailed thinking off\n/no_think\n"
+                "You are a medical lab OCR & image-quality inspector. Return ONLY valid JSON with keys: "
+                "isLabReport (boolean), isBlurryOrUnreadable (boolean), qualityScore (integer 0-100), "
+                'skipReasonFa (short Persian string if invalid/blurry, else ""), '
+                "extractedText (string containing EVERY lab test factor name, numeric/qualitative value, unit, and reference range exactly as printed)."
+            ),
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "این تصویر را بررسی کن و متن کامل برگه آزمایش را با دقت بسیار بالا استخراج کن.\n"
+                        "تمام نام فاکتورها، مقادیر عددی یا کیفی، واحدها و محدوده مرجع را خط به خط در extractedText بنویس."
+                    ),
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": data_uri},
+                },
+            ],
+        },
+    ]
+
+    client, http_client = _make_openai_client(base_url, api_key, timeout_sec, bypass_proxy)
+    try:
+        def _invoke_vision(cli: OpenAI):
+            kwargs: dict[str, Any] = {
+                "model": ocr_model,
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+                "messages": vision_messages,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                return cli.chat.completions.create(**kwargs)
+            except APIStatusError as fmt_err:
+                if fmt_err.status_code in (400, 422) and "response_format" in str(fmt_err).lower():
+                    kwargs.pop("response_format", None)
+                    return cli.chat.completions.create(**kwargs)
+                raise
+
+        try:
+            completion = _invoke_vision(client)
+        except APIStatusError as first_err:
+            first_text = ""
+            if getattr(first_err, "response", None) is not None:
+                try:
+                    first_text = (first_err.response.text or "")[:1500]
+                except Exception:
+                    first_text = ""
+            if first_err.status_code == 403 and not bypass_proxy and "proxy" in first_text.lower():
+                if http_client is not None:
+                    http_client.close()
+                bypass_proxy = True
+                client, http_client = _make_openai_client(base_url, api_key, timeout_sec, True)
+                completion = _invoke_vision(client)
+            else:
+                raise
+
+        parsed, parse_err, meta = _extract_completion_json(completion, job_id)
+        if parsed is not None:
+            is_lab = parsed.get("isLabReport") is not False
+            is_blurry = bool(parsed.get("isBlurryOrUnreadable"))
+            skip_reason = str(parsed.get("skipReasonFa") or "").strip()
+            q_score = parsed.get("qualityScore")
+            extracted_text = str(
+                parsed.get("extractedText")
+                or parsed.get("extracted_text")
+                or parsed.get("text")
+                or ""
+            ).strip()
+            return extracted_text, {
+                "ocrMethod": "vision_llm",
+                "ocrModel": ocr_model,
+                "isLabReport": is_lab,
+                "isBlurryOrUnreadable": is_blurry,
+                "qualityScore": float(q_score) if isinstance(q_score, (int, float)) else None,
+                "skipReasonFa": skip_reason,
+                **meta,
+            }
+
+        # Some OpenAI-compatible vision endpoints ignore JSON instructions and return plain OCR text directly
+        choices = getattr(completion, "choices", None) or []
+        raw_msg = getattr(choices[0], "message", None) if choices else None
+        plain_text = _strip_think_and_fences(
+            _extract_text_from_message_content(getattr(raw_msg, "content", None))
+        ).strip()
+        if len(plain_text) >= 25 and not plain_text.startswith("{"):
+            return plain_text, {
+                "ocrMethod": "vision_llm_plain",
+                "ocrModel": ocr_model,
+                **meta,
+            }
+        raise ValueError(parse_err or "مدل OCR بینایی پاسخ معتبری برنگرداند.")
+    finally:
+        if http_client is not None:
+            try:
+                http_client.close()
+            except Exception:
+                pass
+
+
+def _extract_ocr_with_engine(
+    raw_bytes: bytes,
+    active_config: LlmPromptConfig | None,
+    job_id: str = "",
+) -> tuple[str, dict[str, Any]]:
     engine = active_config.ocr_engine if active_config else LlmPromptConfig.OcrEngine.VISION_LLM
     b64 = base64.b64encode(raw_bytes).decode("ascii")
     logger.info("Extracting OCR -> engine=%s image_bytes=%d", engine, len(raw_bytes))
@@ -580,7 +842,8 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
             poll_req = urllib.request.Request(op_loc, headers={"Ocp-Apim-Subscription-Key": api_key})
             poll_data, _ = _urlopen_json(poll_req, timeout=30, label="Azure Document Intelligence poll")
             if poll_data.get("status") == "succeeded":
-                return (poll_data.get("analyzeResult") or {}).get("content", "").strip()
+                text = (poll_data.get("analyzeResult") or {}).get("content", "").strip()
+                return text, {"ocrMethod": "azure_doc_intel", "modelId": model_id}
             if poll_data.get("status") == "failed":
                 logger.error("Azure Document Intelligence failed -> %s", poll_data.get("error"))
                 raise RuntimeError(f"Azure Document Intelligence OCR failed: {poll_data.get('error')}")
@@ -609,7 +872,8 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
         if first.get("error"):
             logger.error("Google Vision response error -> %s", first.get("error"))
             raise RuntimeError(f"Google Vision error: {first.get('error')}")
-        return ((first.get("fullTextAnnotation") or {}).get("text") or "").strip()
+        text = ((first.get("fullTextAnnotation") or {}).get("text") or "").strip()
+        return text, {"ocrMethod": "google_vision", "feature": feature}
 
     if engine == LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR:
         url = (active_config.local_ocr_url if active_config else "") or os.getenv("LOCAL_OCR_URL", "http://ocr-service:8866/ocr")
@@ -623,11 +887,40 @@ def _extract_ocr_with_engine(raw_bytes: bytes, active_config: LlmPromptConfig | 
             method="POST",
         )
         data, _ = _urlopen_json(req, timeout=90, label="Local OCR Service")
-        return str(data.get("extracted_text") or data.get("text") or "").strip()
+        text = str(data.get("extracted_text") or data.get("text") or "").strip()
+        return text, {"ocrMethod": f"local_{local_engine}", "url": url}
 
-    logger.info("Running pytesseract fallback OCR (lang=fas+eng)")
-    img = Image.open(io.BytesIO(raw_bytes))
-    return pytesseract.image_to_string(img, lang="fas+eng").strip()
+    # Default: VISION_LLM — call multimodal Vision LLM first; fall back to pytesseract if model is text-only
+    try:
+        return _extract_with_vision_llm(raw_bytes, active_config, job_id=job_id)
+    except Exception as vision_err:
+        logger.warning("[job=%s] Vision LLM OCR failed (%s); attempting pytesseract fallback", job_id, vision_err)
+        record_system_log(
+            level="warn",
+            source="ocr",
+            job_id=job_id or None,
+            message=f"استخراج Vision LLM با خطا مواجه شد؛ تلاش جایگزین با pytesseract ({vision_err})",
+            details={"ocrEngine": engine, "visionError": str(vision_err)},
+        )
+        try:
+            text = _run_pytesseract_ocr(raw_bytes)
+            return text, {"ocrMethod": "pytesseract_fallback", "visionError": str(vision_err)}
+        except Exception as tess_err:
+            raise RuntimeError(
+                f"خطا در استخراج متن OCR: مدل بینایی ناموفق بود ({vision_err}) و موتور جایگزین Tesseract نیز در دسترس نبود ({tess_err})."
+            ) from tess_err
+
+
+def _resolve_ocr_engine_label(active_config: LlmPromptConfig | None) -> str:
+    engine = active_config.ocr_engine if active_config else LlmPromptConfig.OcrEngine.VISION_LLM
+    if engine == LlmPromptConfig.OcrEngine.AZURE_DOC_INTEL:
+        return "Azure Document Intelligence"
+    if engine == LlmPromptConfig.OcrEngine.GOOGLE_VISION:
+        return "Google Cloud Vision"
+    if engine == LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR:
+        local_engine = (active_config.local_ocr_engine if active_config else "paddleocr") or "paddleocr"
+        return f"Local OCR ({local_engine})"
+    return "OCR هوشمند"
 
 
 @shared_task(bind=True, max_retries=0, soft_time_limit=300, time_limit=330)
@@ -650,8 +943,10 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             active_config.ocr_engine if active_config else "default",
         )
 
-        if ai_only and (job.ocr_text or "").strip():
-            combined_ocr = job.ocr_text.strip()
+        if ai_only:
+            combined_ocr = (job.ocr_text or "").strip()
+            if not combined_ocr:
+                raise ValueError("متن استخراج‌شده خالی است. لطفاً پیش از شروع تحلیل، متن برگه آزمایش را وارد کنید.")
             job.status = AnalysisJob.Status.PROCESSING
             job.stage = "ai_validating"
             job.progress = 60
@@ -667,19 +962,24 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             _broadcast(job, "job:snapshot")
 
             extracted_pages: list[str] = []
+            ocr_methods_used: list[str] = []
             pages_meta = list(job.pages_meta or [])
             total = len(job.image_keys)
 
             for idx, key in enumerate(job.image_keys, start=1):
                 job.current_page = idx
-                job.progress = int(10 + ((idx - 1) / max(1, total)) * 20)
-                job.save(update_fields=["current_page", "progress", "updated_at"])
+                job.progress = int(10 + ((idx - 1) / max(1, total)) * 35)
+                if idx - 1 < len(pages_meta):
+                    pages_meta[idx - 1]["status"] = "processing"
+                job.pages_meta = pages_meta
+                job.save(update_fields=["current_page", "progress", "pages_meta", "updated_at"])
                 _broadcast(job, "ocr:page_started", f"صفحه {idx} از {total} — در حال استخراج متن...")
 
                 logger.info("[job=%s] Page %d/%d downloading key=%s", job_id, idx, total, key)
                 raw_bytes = download_report_image(key)
                 img = Image.open(io.BytesIO(raw_bytes))
                 sharpness = _check_image_sharpness(img)
+                quality_score = round(min(100.0, max(5.0, sharpness * 4.0)), 1)
                 logger.info("[job=%s] Page %d/%d image=%dx%d sharpness=%.2f", job_id, idx, total, img.width, img.height, sharpness)
 
                 skip_blurry = active_config.skip_blurry_pages if active_config else True
@@ -687,42 +987,106 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                     logger.warning("[job=%s] Page %d/%d skipped (blurry, sharpness=%.2f < 8.0)", job_id, idx, total, sharpness)
                     if idx - 1 < len(pages_meta):
                         pages_meta[idx - 1]["status"] = "skipped"
+                        pages_meta[idx - 1]["qualityScore"] = quality_score
                         pages_meta[idx - 1]["skipReasonFa"] = "تصویر تار یا غیرقابل خواندن است."
                     job.pages_meta = pages_meta
                     job.save(update_fields=["pages_meta", "updated_at"])
                     _broadcast(job, "ocr:page_skipped", "تصویر تار است و نادیده گرفته شد.")
                     continue
 
-                text = _extract_ocr_with_engine(raw_bytes, active_config)
-                logger.info("[job=%s] Page %d/%d OCR extracted chars=%d", job_id, idx, total, len(text))
-                if len(text) < 25:
-                    logger.warning("[job=%s] Page %d/%d skipped (too few chars=%d < 25)", job_id, idx, total, len(text))
+                text, ocr_meta = _extract_ocr_with_engine(raw_bytes, active_config, job_id=str(job_id))
+                if ocr_meta.get("ocrMethod") and str(ocr_meta["ocrMethod"]) not in ocr_methods_used:
+                    ocr_methods_used.append(str(ocr_meta["ocrMethod"]))
+                if isinstance(ocr_meta.get("qualityScore"), (int, float)):
+                    quality_score = round(float(ocr_meta["qualityScore"]), 1)
+                logger.info("[job=%s] Page %d/%d OCR extracted chars=%d method=%s", job_id, idx, total, len(text), ocr_meta.get("ocrMethod"))
+
+                if (
+                    ocr_meta.get("isLabReport") is False
+                    or ocr_meta.get("isBlurryOrUnreadable") is True
+                    or len(text) < 25
+                ):
+                    skip_reason = str(ocr_meta.get("skipReasonFa") or "").strip() or (
+                        "متن آزمایش معتبری در تصویر یافت نشد."
+                    )
+                    logger.warning("[job=%s] Page %d/%d skipped (chars=%d reason=%s)", job_id, idx, total, len(text), skip_reason)
                     if idx - 1 < len(pages_meta):
                         pages_meta[idx - 1]["status"] = "skipped"
-                        pages_meta[idx - 1]["skipReasonFa"] = "متن آزمایش معتبری در تصویر یافت نشد."
+                        pages_meta[idx - 1]["qualityScore"] = quality_score
+                        pages_meta[idx - 1]["ocrText"] = text
+                        pages_meta[idx - 1]["skipReasonFa"] = skip_reason
                     job.pages_meta = pages_meta
                     job.save(update_fields=["pages_meta", "updated_at"])
-                    _broadcast(job, "ocr:page_skipped", "صفحه غیرآزمایشگاهی نادیده گرفته شد.")
+                    _broadcast(job, "ocr:page_skipped", skip_reason)
                     continue
 
                 extracted_pages.append(f"--- صفحه {idx} ---\n{text}")
                 if idx - 1 < len(pages_meta):
                     pages_meta[idx - 1]["status"] = "extracted"
+                    pages_meta[idx - 1]["qualityScore"] = quality_score
                     pages_meta[idx - 1]["ocrText"] = text
                 job.pages_meta = pages_meta
-                job.progress = int(10 + (idx / max(1, total)) * 20)
+                job.progress = int(10 + (idx / max(1, total)) * 40)
                 job.save(update_fields=["pages_meta", "progress", "updated_at"])
                 _broadcast(job, "ocr:page_completed")
 
-            if not extracted_pages:
-                raise ValueError("هیچ صفحه معتبر آزمایشگاهی برای تحلیل یافت نشد.")
-
             combined_ocr = "\n\n".join(extracted_pages)
+            ocr_engine_label = _resolve_ocr_engine_label(active_config)
             job.ocr_text = combined_ocr
-            job.stage = "ai_validating"
-            job.progress = 60
-            job.save(update_fields=["ocr_text", "stage", "progress", "updated_at"])
-            _broadcast(job, "ai:step", "اعتبارسنجی داده‌ها و تطبیق محدوده مرجع...")
+            job.ocr_engine_label = ocr_engine_label
+            job.status = AnalysisJob.Status.PROCESSING
+            job.stage = "ocr_review"
+            job.progress = 55
+            job.error_message = ""
+            job.save(
+                update_fields=[
+                    "ocr_text",
+                    "ocr_engine_label",
+                    "status",
+                    "stage",
+                    "progress",
+                    "error_message",
+                    "updated_at",
+                ]
+            )
+            AuditEvent.objects.create(
+                job=job,
+                event_type="ocr_review_ready",
+                detail={
+                    "ocr_chars": len(combined_ocr),
+                    "extracted_pages": len(extracted_pages),
+                    "total_pages": total,
+                },
+            )
+            record_system_log(
+                level="warn" if len(combined_ocr.strip()) == 0 else "info",
+                source="ocr",
+                job_id=str(job_id),
+                message=(
+                    "استخراج OCR به پایان رسید اما متن معتبری یافت نشد؛ لطفاً متن را دستی وارد یا بررسی کنید"
+                    if len(combined_ocr.strip()) == 0
+                    else "استخراج متن OCR تکمیل شد؛ منتظر بازبینی و تایید کاربر"
+                ),
+                details={
+                    "ocrChars": len(combined_ocr),
+                    "ocrPreview": combined_ocr[:450],
+                    "extractedPages": len(extracted_pages),
+                    "totalPages": total,
+                    "ocrEngine": ocr_engine_label,
+                    "ocrMethods": ocr_methods_used,
+                },
+            )
+            logger.info(
+                "[job=%s] OCR stage finished (chars=%d); pausing at stage=ocr_review",
+                job_id,
+                len(combined_ocr),
+            )
+            _broadcast(
+                job,
+                "ocr:review_ready",
+                "استخراج متن تکمیل شد. لطفاً متن را بررسی و در صورت نیاز اصلاح کنید.",
+            )
+            return
 
         base_url = (active_config.base_url if active_config and active_config.base_url else settings.LLM_BASE_URL)
         model_name = (active_config.model_name if active_config and active_config.model_name else settings.LLM_MODEL)
@@ -749,28 +1113,8 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
 
         bypass_proxy = should_bypass_proxy(base_url)
 
-        def _make_openai_client(force_direct: bool):
-            http_cli = None
-            try:
-                import httpx
-
-                http_timeout = httpx.Timeout(
-                    connect=10.0,
-                    read=float(timeout_sec),
-                    write=30.0,
-                    pool=10.0,
-                )
-                http_cli = httpx.Client(trust_env=not force_direct, timeout=http_timeout)
-            except Exception:
-                http_cli = None
-            cli = OpenAI(
-                base_url=base_url,
-                api_key=api_key,
-                timeout=float(timeout_sec),
-                max_retries=0,
-                **({"http_client": http_cli} if http_cli is not None else {}),
-            )
-            return cli, http_cli
+        def _make_llm_client(force_direct: bool):
+            return _make_openai_client(base_url, api_key, timeout_sec, force_direct)
 
         initial_max_tokens = _resolve_llm_max_tokens()
 
@@ -898,7 +1242,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         ]
 
         llm_started = time.monotonic()
-        client, http_client = _make_openai_client(bypass_proxy)
+        client, http_client = _make_llm_client(bypass_proxy)
         try:
             try:
                 completion = None
@@ -935,7 +1279,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                         if http_client is not None:
                             http_client.close()
                         bypass_proxy = True
-                        client, http_client = _make_openai_client(True)
+                        client, http_client = _make_llm_client(True)
                         completion = _run_chat_completion(
                             client,
                             messages_payload,
@@ -1109,6 +1453,33 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                 except Exception:
                     pass
         normalized_result, score = _normalize_ai_result(result_json, job, is_trisomy)
+        factors_list = normalized_result.get("factors") or []
+        factors_count = len(factors_list)
+        abnormal_count = sum(
+            1 for f in factors_list if f.get("status") in ("بالا", "پایین")
+        )
+        if factors_count == 0:
+            record_system_log(
+                level="warn",
+                source="llm",
+                job_id=str(job_id),
+                message="مدل پاسخ JSON برگرداند اما فهرست فاکتورها خالی است (۰ فاکتور)",
+                details={
+                    "model": model_name,
+                    "isTrisomy": is_trisomy,
+                    "rawResultKeys": list(result_json.keys()) if isinstance(result_json, dict) else [],
+                    "ocrChars": len(combined_ocr),
+                    "ocrPreview": combined_ocr[:450],
+                    "rawResultPreview": json.dumps(result_json, ensure_ascii=False)[:600],
+                },
+            )
+            logger.warning(
+                "[job=%s] Normalized AI result has 0 factors (raw keys=%s, ocr_chars=%d)",
+                job_id,
+                list(result_json.keys()) if isinstance(result_json, dict) else [],
+                len(combined_ocr),
+            )
+
         job.ai_result = normalized_result
         job.dart_health_score = round(score / 2.0, 1)
         job.status = AnalysisJob.Status.DONE
@@ -1116,15 +1487,24 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         job.progress = 100
         job.save()
 
-        AuditEvent.objects.create(job=job, event_type="job_completed", detail={"score": score})
+        AuditEvent.objects.create(
+            job=job,
+            event_type="job_completed",
+            detail={"score": score, "factors_count": factors_count, "abnormal_count": abnormal_count},
+        )
         record_system_log(
             level="info",
             source="pipeline",
             job_id=str(job_id),
-            message=f"تحلیل آزمایش با موفقیت تکمیل شد (امتیاز {score}/10)",
-            details={"score": score, "model": model_name},
+            message=f"تحلیل آزمایش با موفقیت تکمیل شد (امتیاز {score}/10 · {factors_count} فاکتور)",
+            details={
+                "score": score,
+                "model": model_name,
+                "factorsCount": factors_count,
+                "abnormalCount": abnormal_count,
+            },
         )
-        logger.info("[job=%s] Job completed successfully (score=%s)", job_id, score)
+        logger.info("[job=%s] Job completed successfully (score=%s factors=%d)", job_id, score, factors_count)
         _broadcast(job, "job:done")
 
     except Exception as exc:
