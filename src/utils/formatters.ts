@@ -251,7 +251,7 @@ export function isNonCfdnaScreeningReport(params: {
 }
 
 export function filterApplicableUnreadableFields(
-  fields: string[],
+  fields: string[] | null | undefined,
   context: {
     testType?: string | null;
     trisomyType?: string | null;
@@ -259,9 +259,10 @@ export function filterApplicableUnreadableFields(
     resolvedConditions?: Set<string>;
   }
 ): string[] {
+  if (!Array.isArray(fields)) return [];
   const nonCfdna = isNonCfdnaScreeningReport(context);
   return fields.filter((field) => {
-    const clean = field.trim();
+    const clean = String(field ?? '').trim();
     if (!clean) return false;
     const lower = clean.toLowerCase();
 
@@ -298,8 +299,10 @@ export function isTrisomyAnalysisJob(job: AnalysisJob): boolean {
 
 export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
   const details = job.ai_result?.trisomy_details;
-  const mainRows = details?.main_results ?? [];
-  const additionalRows = details?.additional_results ?? [];
+  const mainRows = Array.isArray(details?.main_results) ? details.main_results : [];
+  const additionalRows = Array.isArray(details?.additional_results)
+    ? details.additional_results
+    : [];
   const allRows = [...mainRows, ...additionalRows];
 
   let status: 'negative' | 'positive' | 'intermediate' | 'unclear' = 'negative';
@@ -329,7 +332,7 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
     unclearCount = resolvedRisks.filter((r) => r === 'unclear').length;
 
     const lowFetalFraction =
-      details.fetal_fraction_percent !== null &&
+      typeof details.fetal_fraction_percent === 'number' &&
       details.fetal_fraction_percent < 4.0;
     const applicableUnreadable = filterApplicableUnreadableFields(
       details.unreadable_fields,
@@ -352,7 +355,9 @@ export function getTrisomyVerdict(job: AnalysisJob): TrisomyVerdict {
       status = 'negative';
     }
   } else {
-    const factors = job.ai_result?.factors ?? [];
+    const factors = Array.isArray(job.ai_result?.factors)
+      ? job.ai_result.factors
+      : [];
     positiveCount = factors.filter(
       (f) => f.status === 'بالا' || f.status === 'پایین'
     ).length;

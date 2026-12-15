@@ -22,7 +22,12 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import type { AnalysisJob, TrisomyRiskCategory } from '../types/lab';
+import type {
+  AnalysisJob,
+  FactorStatus,
+  HealthLabel,
+  TrisomyRiskCategory,
+} from '../types/lab';
 import {
   filterApplicableUnreadableFields,
   formatShamsiDate,
@@ -163,6 +168,38 @@ function formatFactorDisplayValue(
   return { text: `${verdict} · ${raw}`, isPersian: true };
 }
 
+function normalizeDisplayFactorStatus(raw: unknown): FactorStatus {
+  const clean = String(raw ?? '').trim();
+  if (clean === 'نرمال' || clean === 'بالا' || clean === 'پایین' || clean === 'ناشناخت') {
+    return clean;
+  }
+  const lower = clean.toLowerCase();
+  if (lower === 'normal') return 'نرمال';
+  if (lower === 'high') return 'بالا';
+  if (lower === 'low') return 'پایین';
+  return 'ناشناخت';
+}
+
+function normalizeDisplayHealthLabel(raw: unknown): HealthLabel {
+  const clean = String(raw ?? '').trim();
+  if (
+    clean === 'عالی' ||
+    clean === 'خوب' ||
+    clean === 'متوسط' ||
+    clean === 'ضعیف' ||
+    clean === 'بحرانی'
+  ) {
+    return clean;
+  }
+  const lower = clean.toLowerCase();
+  if (lower === 'excellent') return 'عالی';
+  if (lower === 'good') return 'خوب';
+  if (lower === 'moderate' || lower === 'fair') return 'متوسط';
+  if (lower === 'poor') return 'ضعیف';
+  if (lower === 'critical') return 'بحرانی';
+  return 'متوسط';
+}
+
 export function ResultDetailScreen({
   job,
   onBack,
@@ -184,27 +221,95 @@ export function ResultDetailScreen({
     trisomyType: job.trisomy_type,
     fetalFractionPercent: ai?.trisomy_details?.fetal_fraction_percent,
   });
+
+  const trisomyMainResults = useMemo(
+    () =>
+      Array.isArray(ai?.trisomy_details?.main_results)
+        ? ai.trisomy_details.main_results
+        : [],
+    [ai]
+  );
+  const trisomyAdditionalResults = useMemo(
+    () =>
+      Array.isArray(ai?.trisomy_details?.additional_results)
+        ? ai.trisomy_details.additional_results
+        : [],
+    [ai]
+  );
+  const trisomyNotes = useMemo(
+    () =>
+      Array.isArray(ai?.trisomy_details?.notes)
+        ? ai.trisomy_details.notes.filter((n): n is string => Boolean(n))
+        : [],
+    [ai]
+  );
+
   const visibleUnreadableFields = useMemo(() => {
     const td = ai?.trisomy_details;
     if (!td) return [];
     const resolvedConditions = new Set<string>();
-    for (const r of td.main_results) {
+    for (const r of trisomyMainResults) {
       if (resolveTrisomyRowRisk(r) !== 'unclear') resolvedConditions.add(r.condition);
     }
-    for (const r of td.additional_results) {
+    for (const r of trisomyAdditionalResults) {
       if (resolveTrisomyRowRisk(r) !== 'unclear') resolvedConditions.add(r.condition);
     }
-    return filterApplicableUnreadableFields(td.unreadable_fields, {
-      testType: ai?.test_type,
-      trisomyType: job.trisomy_type,
-      fetalFractionPercent: td.fetal_fraction_percent,
-      resolvedConditions,
-    });
-  }, [ai, job.trisomy_type]);
-  const rating = ai?.health_rating;
+    return filterApplicableUnreadableFields(
+      Array.isArray(td.unreadable_fields) ? td.unreadable_fields : [],
+      {
+        testType: ai?.test_type,
+        trisomyType: job.trisomy_type,
+        fetalFractionPercent: td.fetal_fraction_percent,
+        resolvedConditions,
+      }
+    );
+  }, [ai, job.trisomy_type, trisomyMainResults, trisomyAdditionalResults]);
+
+  const rawRating = ai?.health_rating as
+    | { score?: number; label?: HealthLabel | string; reasoning?: string; reasoning_fa?: string }
+    | null
+    | undefined;
+  const rating = rawRating
+    ? {
+        score: typeof rawRating.score === 'number' ? rawRating.score : 5,
+        label: normalizeDisplayHealthLabel(rawRating.label),
+        reasoning: rawRating.reasoning || rawRating.reasoning_fa || '',
+      }
+    : null;
   const healthStyle = getHealthStyle(rating?.label);
 
-  const factors = ai?.factors ?? [];
+  const testCategories = useMemo(
+    () =>
+      Array.isArray(ai?.test_categories)
+        ? ai.test_categories.filter((c): c is string => Boolean(c))
+        : [],
+    [ai]
+  );
+
+  const possibleReasons = useMemo(
+    () =>
+      Array.isArray(ai?.possible_reasons)
+        ? ai.possible_reasons.filter((r): r is string => Boolean(r))
+        : [],
+    [ai]
+  );
+
+  const factors = useMemo(
+    () =>
+      Array.isArray(ai?.factors)
+        ? ai.factors.map((f) => ({
+            ...f,
+            name: String(f?.name ?? ''),
+            value: String(f?.value ?? ''),
+            unit: f?.unit ? String(f.unit) : '',
+            reference_range: f?.reference_range ? String(f.reference_range) : '',
+            status: normalizeDisplayFactorStatus(f?.status),
+            explanation_fa: String(f?.explanation_fa ?? ''),
+          }))
+        : [],
+    [ai]
+  );
+
   const abnormalCount = useMemo(
     () =>
       factors.filter((f) => f.status === 'بالا' || f.status === 'پایین').length,
@@ -219,11 +324,27 @@ export function ResultDetailScreen({
     return factors.filter((f) => f.status === 'نرمال');
   }, [factors, factorFilter]);
 
-  const tagEntries = Object.entries(ai?.tags ?? {});
+  const tagEntries = useMemo<[string, HealthLabel][]>(() => {
+    const rawTags = ai?.tags as unknown;
+    if (Array.isArray(rawTags)) {
+      return rawTags
+        .filter((item): item is { category?: string; label?: string } => Boolean(item && typeof item === 'object'))
+        .filter((item) => Boolean(item.category))
+        .map((item) => [String(item.category), normalizeDisplayHealthLabel(item.label)]);
+    }
+    if (rawTags && typeof rawTags === 'object') {
+      return Object.entries(rawTags as Record<string, unknown>)
+        .filter(([k]) => Boolean(k))
+        .map(([k, v]) => [k, normalizeDisplayHealthLabel(v)]);
+    }
+    return [];
+  }, [ai]);
+
+  const pagesCount = Array.isArray(job.pages) ? job.pages.length : 0;
 
   const actionMenuItems: MenuEntry[] = useMemo(
     () => [
-      ...(onEditOcr && (job.ocr_text?.trim() || job.pages.length > 0)
+      ...(onEditOcr && (job.ocr_text?.trim() || pagesCount > 0)
         ? [
             {
               label: 'ویرایش متن OCR و تحلیل مجدد',
@@ -250,7 +371,7 @@ export function ResultDetailScreen({
         onSelect: () => setConfirmDeleteOpen(true),
       },
     ],
-    [job, onEditOcr, onRetry]
+    [job, pagesCount, onEditOcr, onRetry]
   );
 
   const handleConfirmDelete = async () => {
@@ -315,9 +436,9 @@ export function ResultDetailScreen({
                   {ai.test_type || 'آزمایش پزشکی'} · {toPersianDigits(job.page_count)} صفحه
                   {job.owner_name ? ` · ${job.owner_name}` : ''}
                 </p>
-                {ai.test_categories && ai.test_categories.length > 0 && (
+                {testCategories.length > 0 && (
                   <p className="mt-1 text-[11px] text-slate-500">
-                    بخش‌ها: {ai.test_categories.join(' · ')}
+                    بخش‌ها: {testCategories.join(' · ')}
                   </p>
                 )}
               </div>
@@ -357,7 +478,7 @@ export function ResultDetailScreen({
 
                   {ai.trisomy_details && (
                     <div className="mt-4 w-full space-y-2 border-t border-slate-900/10 pt-3 text-xs text-slate-600">
-                      {ai.trisomy_details.fetal_fraction_percent !== null && (
+                      {typeof ai.trisomy_details.fetal_fraction_percent === 'number' && (
                         <div className="flex items-center justify-between">
                           <span>کسر جنینی (Fetal Fraction)</span>
                           <span className="font-semibold text-slate-900 tabular-nums">
@@ -452,13 +573,13 @@ export function ResultDetailScreen({
                 {ai.summary_fa}
               </p>
 
-              {ai.possible_reasons.length > 0 && (
+              {possibleReasons.length > 0 && (
                 <div className="mt-5 border-t border-slate-900/10 pt-4">
                   <h3 className="text-xs font-semibold text-slate-500">
                     دلایل رایج تجویز این آزمایش
                   </h3>
                   <ul className="mt-2.5 space-y-1.5 text-sm text-slate-700">
-                    {ai.possible_reasons.map((reason, idx) => (
+                    {possibleReasons.map((reason, idx) => (
                       <li key={idx} className="flex items-start gap-2">
                         <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-teal-600" />
                         <span>{reason}</span>
@@ -483,7 +604,7 @@ export function ResultDetailScreen({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3 text-xs">
-                    {ai.trisomy_details.fetal_fraction_percent !== null && (
+                    {typeof ai.trisomy_details.fetal_fraction_percent === 'number' && (
                       <span
                         className={`rounded-lg px-2.5 py-1 font-semibold tabular-nums ${
                           ai.trisomy_details.fetal_fraction_percent < 4
@@ -505,13 +626,13 @@ export function ResultDetailScreen({
                   </div>
                 </div>
 
-                {ai.trisomy_details.main_results.length > 0 && (
+                {trisomyMainResults.length > 0 && (
                   <div className="mt-4 space-y-2">
                     <h3 className="text-xs font-semibold text-slate-500">
                       نتایج اصلی کروموزومی
                     </h3>
                     <div className="divide-y divide-slate-900/10 rounded-xl border border-white/75 bg-white/45">
-                      {ai.trisomy_details.main_results.map((item, idx) => {
+                      {trisomyMainResults.map((item, idx) => {
                         const badge = getTrisomyRiskBadge(resolveTrisomyRowRisk(item));
                         return (
                           <div
@@ -552,13 +673,13 @@ export function ResultDetailScreen({
                   </div>
                 )}
 
-                {ai.trisomy_details.additional_results.length > 0 && (
+                {trisomyAdditionalResults.length > 0 && (
                   <div className="mt-4 space-y-2">
                     <h3 className="text-xs font-semibold text-slate-500">
                       سایر کروموزوم‌ها و بررسی‌های تکمیلی
                     </h3>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {ai.trisomy_details.additional_results.map((item, idx) => {
+                      {trisomyAdditionalResults.map((item, idx) => {
                         const badge = getTrisomyRiskBadge(resolveTrisomyRowRisk(item));
                         return (
                           <div
@@ -581,7 +702,7 @@ export function ResultDetailScreen({
                 )}
 
                 {(visibleUnreadableFields.length > 0 ||
-                  ai.trisomy_details.notes.length > 0) && (
+                  trisomyNotes.length > 0) && (
                   <div className="mt-4 space-y-2 border-t border-slate-900/10 pt-3 text-xs">
                     {visibleUnreadableFields.length > 0 && (
                       <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-amber-900">
@@ -597,10 +718,10 @@ export function ResultDetailScreen({
                         </span>
                       </div>
                     )}
-                    {ai.trisomy_details.notes.length > 0 && (
+                    {trisomyNotes.length > 0 && (
                       <div className="lab-glass-well rounded-xl px-3.5 py-2.5 text-slate-700">
                         <span className="font-bold text-slate-900">یادداشت‌های برگه: </span>
-                        <span>{ai.trisomy_details.notes.join(' · ')}</span>
+                        <span>{trisomyNotes.join(' · ')}</span>
                       </div>
                     )}
                   </div>

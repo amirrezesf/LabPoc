@@ -210,6 +210,224 @@ def _resolve_llm_max_tokens() -> int:
     return 4096
 
 
+def _normalize_health_label(raw: Any) -> str:
+    clean = str(raw or "").strip()
+    valid = ("عالی", "خوب", "متوسط", "ضعیف", "بحرانی")
+    if clean in valid:
+        return clean
+    lower = clean.lower()
+    if lower == "excellent":
+        return "عالی"
+    if lower == "good":
+        return "خوب"
+    if lower in ("moderate", "fair"):
+        return "متوسط"
+    if lower == "poor":
+        return "ضعیف"
+    if lower == "critical":
+        return "بحرانی"
+    return "متوسط"
+
+
+def _normalize_factor_status(raw: Any) -> str:
+    clean = str(raw or "").strip()
+    if clean in ("نرمال", "بالا", "پایین", "ناشناخت"):
+        return clean
+    lower = clean.lower()
+    if lower == "normal":
+        return "نرمال"
+    if lower == "high":
+        return "بالا"
+    if lower == "low":
+        return "پایین"
+    return "ناشناخت"
+
+
+def _normalize_ai_result(raw: dict[str, Any], job: AnalysisJob, is_trisomy: bool) -> tuple[dict[str, Any], int]:
+    raw_tags = raw.get("tags")
+    tag_map: dict[str, str] = {}
+    if isinstance(raw_tags, list):
+        for item in raw_tags:
+            if isinstance(item, dict) and item.get("category"):
+                tag_map[str(item["category"])] = _normalize_health_label(item.get("label"))
+    elif isinstance(raw_tags, dict):
+        for k, v in raw_tags.items():
+            if k:
+                tag_map[str(k)] = _normalize_health_label(v)
+
+    test_categories_raw = raw.get("test_categories")
+    test_categories = (
+        [str(c) for c in test_categories_raw if c]
+        if isinstance(test_categories_raw, list)
+        else []
+    )
+    possible_reasons_raw = raw.get("possible_reasons")
+    possible_reasons = (
+        [str(r) for r in possible_reasons_raw[:3] if r]
+        if isinstance(possible_reasons_raw, list)
+        else []
+    )
+
+    if is_trisomy:
+        main_results = [
+            r for r in (raw.get("main_results") or []) if isinstance(r, dict)
+        ] if isinstance(raw.get("main_results"), list) else []
+        additional_results = [
+            r for r in (raw.get("additional_results") or []) if isinstance(r, dict)
+        ] if isinstance(raw.get("additional_results"), list) else []
+        unreadable_fields = (
+            [str(x) for x in (raw.get("unreadable_fields") or []) if x]
+            if isinstance(raw.get("unreadable_fields"), list)
+            else []
+        )
+        notes = (
+            [str(x) for x in (raw.get("notes") or []) if x]
+            if isinstance(raw.get("notes"), list)
+            else []
+        )
+        all_rows = main_results + additional_results
+        high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
+        intermediate_count = sum(1 for r in all_rows if r.get("risk_category") == "intermediate")
+        unclear_count = sum(1 for r in all_rows if r.get("risk_category") == "unclear")
+        fetal_frac_raw = raw.get("fetal_fraction_percent")
+        fetal_frac: float | None = None
+        if isinstance(fetal_frac_raw, (int, float)):
+            fetal_frac = float(fetal_frac_raw)
+
+        if high_count > 0:
+            score, rating_label = 2, "ضعیف"
+        elif intermediate_count > 0:
+            score, rating_label = 6, "متوسط"
+        elif unclear_count > 0 or unreadable_fields or (fetal_frac is not None and fetal_frac < 4.0):
+            score, rating_label = 5, "متوسط"
+        else:
+            score, rating_label = 10, "عالی"
+
+        factors_raw = raw.get("factors")
+        norm_factors: list[dict[str, Any]] = []
+        if isinstance(factors_raw, list):
+            for f in factors_raw:
+                if not isinstance(f, dict):
+                    continue
+                norm_factors.append(
+                    {
+                        "name": str(f.get("name") or ""),
+                        "value": str(f.get("value") if f.get("value") is not None else ""),
+                        "unit": str(f.get("unit") or ""),
+                        "reference_range": str(f.get("reference_range") or ""),
+                        "status": _normalize_factor_status(f.get("status")),
+                        "clinical_significance": str(f.get("clinical_significance") or "normal"),
+                        "explanation_fa": str(f.get("explanation_fa") or ""),
+                    }
+                )
+        else:
+            for r in all_rows:
+                risk = str(r.get("risk_category") or "unclear")
+                verdict = (
+                    "مثبت (پرخطر)"
+                    if risk == "high_risk"
+                    else "بینابینی"
+                    if risk == "intermediate"
+                    else "منفی (کم‌خطر)"
+                    if risk == "low_risk"
+                    else "نامشخص"
+                )
+                status = (
+                    "بالا"
+                    if risk == "high_risk"
+                    else "ناشناخت"
+                    if risk in ("intermediate", "unclear")
+                    else "نرمال"
+                )
+                norm_factors.append(
+                    {
+                        "name": str(r.get("condition") or ""),
+                        "value": verdict,
+                        "unit": "",
+                        "reference_range": str(r.get("risk_category_raw") or "Negative / Low risk"),
+                        "status": status,
+                        "clinical_significance": "major" if risk == "high_risk" else "normal",
+                        "explanation_fa": str(r.get("explanation_fa") or ""),
+                    }
+                )
+
+        existing_hr = raw.get("health_rating") if isinstance(raw.get("health_rating"), dict) else {}
+        normalized = {
+            "test_type": str(raw.get("test_type") or job.trisomy_type or "غربالگری بارداری و تریزومی"),
+            "suggested_category": "غربالگری بارداری و تریزومی",
+            "test_categories": test_categories or ["غربالگری تریزومی"],
+            "summary_fa": str(raw.get("summary_fa") or ""),
+            "health_rating": {
+                "score": score,
+                "label": rating_label,
+                "reasoning": str(existing_hr.get("reasoning_fa") or existing_hr.get("reasoning") or ""),
+            },
+            "tags": tag_map,
+            "possible_reasons": possible_reasons,
+            "factors": norm_factors,
+            "trisomy_details": raw.get("trisomy_details")
+            if isinstance(raw.get("trisomy_details"), dict)
+            else {
+                "is_cfdna_report": bool(raw.get("is_cfdna_report", True)),
+                "fetal_fraction_percent": fetal_frac,
+                "fetal_sex": raw.get("fetal_sex") if raw.get("fetal_sex") in ("Female", "Male") else None,
+                "main_results": main_results,
+                "additional_results": additional_results,
+                "unreadable_fields": unreadable_fields,
+                "notes": notes,
+            },
+        }
+        return normalized, score
+
+    raw_hr = raw.get("health_rating") if isinstance(raw.get("health_rating"), dict) else {}
+    try:
+        score = int(round(float(raw_hr.get("score", 5))))
+    except Exception:
+        score = 5
+    score = max(1, min(10, score))
+
+    norm_factors = []
+    if isinstance(raw.get("factors"), list):
+        for f in raw["factors"]:
+            if not isinstance(f, dict):
+                continue
+            item: dict[str, Any] = {
+                "name": str(f.get("name") or ""),
+                "value": str(f.get("value") if f.get("value") is not None else ""),
+                "unit": str(f.get("unit") or ""),
+                "reference_range": str(f.get("reference_range") or ""),
+                "status": _normalize_factor_status(f.get("status")),
+                "explanation_fa": str(f.get("explanation_fa") or ""),
+            }
+            if isinstance(f.get("reference_min"), (int, float)):
+                item["reference_min"] = float(f["reference_min"])
+            if isinstance(f.get("reference_max"), (int, float)):
+                item["reference_max"] = float(f["reference_max"])
+            if f.get("clinical_significance"):
+                item["clinical_significance"] = str(f["clinical_significance"])
+            norm_factors.append(item)
+
+    normalized = {
+        "test_type": str(raw.get("test_type") or "آزمایش پزشکی"),
+        **(
+            {"suggested_category": str(raw["suggested_category"])}
+            if raw.get("suggested_category")
+            else {}
+        ),
+        "test_categories": test_categories,
+        "summary_fa": str(raw.get("summary_fa") or ""),
+        "health_rating": {
+            "score": score,
+            "label": _normalize_health_label(raw_hr.get("label")),
+            "reasoning": str(raw_hr.get("reasoning_fa") or raw_hr.get("reasoning") or ""),
+        },
+        "tags": tag_map,
+        "possible_reasons": possible_reasons,
+        "factors": norm_factors,
+    }
+    return normalized, score
+
+
 def _extract_completion_json(
     completion: Any, job_id: str
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
@@ -890,21 +1108,8 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                     http_client.close()
                 except Exception:
                     pass
-        if is_trisomy:
-            all_rows = list(result_json.get("main_results") or []) + list(result_json.get("additional_results") or [])
-            high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
-            unclear_count = sum(1 for r in all_rows if r.get("risk_category") == "unclear")
-            if high_count > 0:
-                score, rating_label = 2, "ضعیف"
-            elif unclear_count > 0 or result_json.get("unreadable_fields"):
-                score, rating_label = 5, "متوسط"
-            else:
-                score, rating_label = 10, "عالی"
-            result_json.setdefault("health_rating", {"score": score, "label": rating_label, "reasoning": ""})
-        else:
-            score = int(result_json.get("health_rating", {}).get("score", 5))
-
-        job.ai_result = result_json
+        normalized_result, score = _normalize_ai_result(result_json, job, is_trisomy)
+        job.ai_result = normalized_result
         job.dart_health_score = round(score / 2.0, 1)
         job.status = AnalysisJob.Status.DONE
         job.stage = "done"
