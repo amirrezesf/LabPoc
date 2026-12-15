@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+import traceback as tb_module
 import urllib.error
 import urllib.request
 from datetime import timedelta
@@ -14,9 +15,11 @@ from celery import shared_task
 from channels.layers import get_channel_layer
 from django.conf import settings
 from django.utils import timezone
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from PIL import Image, ImageFilter, ImageStat
 import pytesseract
+
+from .log_store import record_system_log
 
 from .models import (
     DEFAULT_GENERAL_LAB_PROMPT,
@@ -226,13 +229,26 @@ def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tupl
     except urllib.error.HTTPError as err:
         body = ""
         try:
-            body = err.read().decode("utf-8", errors="replace")[:500]
+            body = err.read().decode("utf-8", errors="replace")[:800]
         except Exception:
             pass
         logger.error("%s HTTP %s from %s -> body=%s", label, err.code, req.full_url, body)
+        record_system_log(
+            level="error",
+            source="ocr",
+            status_code=err.code,
+            message=f"{label} HTTP {err.code}",
+            details={"url": req.full_url, "statusCode": err.code, "responseBody": body},
+        )
         raise RuntimeError(f"{label} HTTP {err.code}: {body or err.reason}") from err
     except urllib.error.URLError as err:
         logger.error("%s URL error reaching %s -> %s", label, req.full_url, err.reason)
+        record_system_log(
+            level="error",
+            source="ocr",
+            message=f"{label} connection error: {err.reason}",
+            details={"url": req.full_url, "reason": str(err.reason)},
+        )
         raise RuntimeError(f"{label} connection error ({req.full_url}): {err.reason}") from err
 
 
@@ -413,7 +429,8 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         model_name = (active_config.model_name if active_config and active_config.model_name else settings.LLM_MODEL)
         temperature = active_config.temperature if active_config else 0.2
         env_var = (active_config.api_key_env_var if active_config and active_config.api_key_env_var else "LLM_API_KEY")
-        api_key = os.getenv(env_var, "").strip() or settings.LLM_API_KEY
+        env_key_value = os.getenv(env_var, "").strip()
+        api_key = env_key_value or settings.LLM_API_KEY
         timeout_sec = active_config.timeout_seconds if active_config else 90
         is_trisomy = job.category == AnalysisJob.Category.TRISOMY_PREGNANCY
         if is_trisomy:
@@ -432,13 +449,32 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             rendered_prompt = _render_general_prompt(prompt_template, job, combined_ocr)
 
         logger.info(
-            "[job=%s] Calling LLM -> base_url=%s model=%s has_key=%s is_trisomy=%s ocr_chars=%d",
+            "[job=%s] Calling LLM -> base_url=%s model=%s api_key_env=%s has_env_key=%s is_trisomy=%s ocr_chars=%d",
             job_id,
             base_url,
             model_name,
-            bool(api_key),
+            env_var,
+            bool(env_key_value),
             is_trisomy,
             len(combined_ocr),
+        )
+        record_system_log(
+            level="info",
+            source="llm",
+            job_id=str(job_id),
+            message=f"ارسال درخواست تحلیل به مدل {model_name}",
+            details={
+                "baseUrl": base_url,
+                "model": model_name,
+                "apiKeyEnvVar": env_var,
+                "hasEnvKey": bool(env_key_value),
+                "usingFallbackKey": not bool(env_key_value),
+                "temperature": temperature,
+                "timeoutSeconds": timeout_sec,
+                "isTrisomy": is_trisomy,
+                "ocrChars": len(combined_ocr),
+                "promptChars": len(rendered_prompt),
+            },
         )
         client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_sec)
         job.stage = "ai_insights"
@@ -454,27 +490,86 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             {"role": "user", "content": rendered_prompt},
         ]
 
+        llm_started = time.monotonic()
         try:
-            completion = client.chat.completions.create(
-                model=model_name,
-                temperature=temperature,
-                messages=messages_payload,
-                response_format={"type": "json_object"},
-            )
-        except Exception as req_exc:
-            if "response_format" in str(req_exc).lower():
-                logger.warning(
-                    "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
-                    job_id,
-                    req_exc,
-                )
+            try:
                 completion = client.chat.completions.create(
                     model=model_name,
                     temperature=temperature,
                     messages=messages_payload,
+                    response_format={"type": "json_object"},
                 )
-            else:
-                raise
+            except APIStatusError as status_exc:
+                if status_exc.status_code == 400 and "response_format" in str(status_exc).lower():
+                    logger.warning(
+                        "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
+                        job_id,
+                        status_exc,
+                    )
+                    completion = client.chat.completions.create(
+                        model=model_name,
+                        temperature=temperature,
+                        messages=messages_payload,
+                    )
+                else:
+                    raise
+        except APIStatusError as api_err:
+            duration_ms = int((time.monotonic() - llm_started) * 1000)
+            resp = getattr(api_err, "response", None)
+            resp_text = ""
+            safe_headers: dict[str, str] = {}
+            if resp is not None:
+                try:
+                    resp_text = (resp.text or "")[:1500]
+                except Exception:
+                    resp_text = ""
+                for h_name in ("server", "cf-ray", "content-type", "x-request-id", "www-authenticate"):
+                    h_val = resp.headers.get(h_name)
+                    if h_val:
+                        safe_headers[h_name] = h_val
+            record_system_log(
+                level="error",
+                source="llm",
+                job_id=str(job_id),
+                status_code=api_err.status_code,
+                duration_ms=duration_ms,
+                message=f"خطای HTTP {api_err.status_code} از سرور مدل ({model_name})",
+                details={
+                    "baseUrl": base_url,
+                    "model": model_name,
+                    "apiKeyEnvVar": env_var,
+                    "hasEnvKey": bool(env_key_value),
+                    "usingFallbackKey": not bool(env_key_value),
+                    "statusCode": api_err.status_code,
+                    "responseBody": resp_text or str(getattr(api_err, "body", "") or api_err),
+                    "responseHeaders": safe_headers,
+                },
+                traceback_text=tb_module.format_exc(),
+            )
+            snippet = (resp_text or str(api_err)).strip().replace("\n", " ")[:220]
+            if api_err.status_code == 403:
+                raise RuntimeError(
+                    f"خطای دسترسی از سرور مدل (HTTP 403): {snippet} — متغیر محیطی {env_var}، آدرس سرور و مجوز مدل را بررسی کنید (جزئیات در صفحه لاگ‌ها ثبت شد)."
+                ) from api_err
+            raise RuntimeError(f"خطای سرور مدل (HTTP {api_err.status_code}): {snippet}") from api_err
+        except (APIConnectionError, APITimeoutError) as net_err:
+            duration_ms = int((time.monotonic() - llm_started) * 1000)
+            record_system_log(
+                level="error",
+                source="llm",
+                job_id=str(job_id),
+                duration_ms=duration_ms,
+                message=f"خطای شبکه/اتصال به سرور مدل: {net_err}",
+                details={
+                    "baseUrl": base_url,
+                    "model": model_name,
+                    "apiKeyEnvVar": env_var,
+                    "hasEnvKey": bool(env_key_value),
+                    "errorType": type(net_err).__name__,
+                },
+                traceback_text=tb_module.format_exc(),
+            )
+            raise
 
         result_json, empty_err = _extract_completion_json(completion, job_id)
         if result_json is None:

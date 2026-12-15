@@ -27,6 +27,7 @@ urlpatterns = [
     path("api/settings/reset-trisomy-prompt/", views.settings_reset_trisomy_prompt, name="settings-reset-trisomy-prompt"),
     path("api/settings/test/", views.settings_test_llm, name="settings-test-llm"),
     path("api/settings/test-ocr/", views.settings_test_ocr, name="settings-test-ocr"),
+    path("api/logs/", views.logs_view, name="system-logs"),
     path("api/uploads/<path:object_key>", views.serve_protected_upload, name="protected-upload"),
     path("api/", include(router.urls)),
 ]

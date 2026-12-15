@@ -314,3 +314,56 @@ export interface TestOcrResponse {
   latencyMs?: number;
   message: string;
 }
+
+export type SystemLogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export type SystemLogSource =
+  | 'api'
+  | 'pipeline'
+  | 'ocr'
+  | 'llm'
+  | 'auth'
+  | 'storage'
+  | 'settings'
+  | 'proxy'
+  | 'ws'
+  | 'system';
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: SystemLogLevel;
+  source: SystemLogSource;
+  message: string;
+  jobId?: string | null;
+  userId?: string | null;
+  username?: string | null;
+  method?: string | null;
+  path?: string | null;
+  statusCode?: number | null;
+  durationMs?: number | null;
+  details?: Record<string, unknown> | null;
+  traceback?: string | null;
+}
+
+export interface SystemDiagnosticsSummary {
+  ocrEngine: string;
+  provider: string;
+  llmBaseUrl: string;
+  llmModel: string;
+  ocrModel: string;
+  apiKeyEnvVar: string;
+  apiKeyConfigured: boolean;
+  azureKeyConfigured: boolean;
+  googleVisionKeyConfigured: boolean;
+  localOcrKeyConfigured: boolean;
+  djangoBackendUrl?: string;
+}
+
+export interface SystemLogsResponse {
+  logs: SystemLogEntry[];
+  total: number;
+  backendMode: 'django' | 'express';
+  diagnostics: SystemDiagnosticsSummary;
+}
+

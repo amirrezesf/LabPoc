@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   Plus,
+  ScrollText,
   SlidersHorizontal,
   Users,
   X,
@@ -27,7 +28,8 @@ export type AppScreen =
   | 'detail'
   | 'billing'
   | 'users'
-  | 'settings';
+  | 'settings'
+  | 'logs';
 
 interface TopBarProps {
   user: UserPublic;
@@ -40,6 +42,7 @@ interface TopBarProps {
   onNavigateBilling: () => void;
   onNavigateUsers: () => void;
   onNavigateSettings: () => void;
+  onNavigateLogs: () => void;
   onNavigateAdd: () => void;
   onLogout: () => void;
 }
@@ -68,6 +71,8 @@ function getDefaultTitle(screen: AppScreen): string {
       return 'کاربران و بیماران کلینیک';
     case 'settings':
       return 'تنظیمات مدل و پرامپت‌ها';
+    case 'logs':
+      return 'لاگ‌ها و عیب‌یابی سیستم';
   }
 }
 
@@ -82,6 +87,7 @@ export function TopBar({
   onNavigateBilling,
   onNavigateUsers,
   onNavigateSettings,
+  onNavigateLogs,
   onNavigateAdd,
   onLogout,
 }: TopBarProps) {
@@ -105,7 +111,7 @@ export function TopBar({
   }, [mobileMenuOpen]);
 
   const navItems: Array<{
-    key: 'dashboard' | 'trisomy' | 'queue' | 'billing' | 'users' | 'settings';
+    key: 'dashboard' | 'trisomy' | 'queue' | 'billing' | 'users' | 'settings' | 'logs';
     shortLabel: string;
     fullLabel: string;
     icon: typeof LayoutGrid;
@@ -155,6 +161,14 @@ export function TopBar({
             icon: SlidersHorizontal,
             active: currentScreen === 'settings',
             onSelect: onNavigateSettings,
+          },
+          {
+            key: 'logs' as const,
+            shortLabel: 'لاگ‌ها',
+            fullLabel: 'لاگ‌ها و عیب‌یابی سیستم',
+            icon: ScrollText,
+            active: currentScreen === 'logs',
+            onSelect: onNavigateLogs,
           },
         ]
       : [

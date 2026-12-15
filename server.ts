@@ -30,6 +30,12 @@ import {
   verifyRefreshToken,
   type StoredUserRecord,
 } from './server/authStore.ts';
+import {
+  clearSystemLogs,
+  installConsoleLogCapture,
+  querySystemLogs,
+  recordSystemLog,
+} from './server/logStore.ts';
 import { testOcrConnection } from './server/ocrProviders.ts';
 import {
   runAiAnalysisPipeline,
@@ -452,10 +458,58 @@ function requireOperator(
 }
 
 async function startServer() {
+  installConsoleLogCapture();
   const app = express();
   app.set('trust proxy', 1);
   app.use('/api', createDynamicDjangoHttpProxy());
   app.use(express.json({ limit: '2mb' }));
+
+  app.use('/api', (req: AuthenticatedRequest, res, next) => {
+    const started = Date.now();
+    const reqPath = req.originalUrl || req.path || '';
+    if (reqPath.startsWith('/api/logs/')) {
+      next();
+      return;
+    }
+
+    let capturedBody = '';
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.statusCode >= 400 && body && typeof body === 'object') {
+        const obj = body as Record<string, unknown>;
+        capturedBody = String(
+          obj.error || obj.message || obj.detail || JSON.stringify(obj)
+        ).slice(0, 500);
+      }
+      return origJson(body);
+    }) as express.Response['json'];
+
+    res.on('finish', () => {
+      if (res.statusCode < 400) return;
+      if (
+        reqPath.startsWith('/api/auth/me') &&
+        req.method === 'GET' &&
+        res.statusCode === 401
+      ) {
+        return;
+      }
+      const level = res.statusCode >= 500 ? 'error' : 'warn';
+      const source = reqPath.startsWith('/api/auth/') ? 'auth' : 'api';
+      recordSystemLog({
+        level,
+        source,
+        method: req.method,
+        path: reqPath,
+        statusCode: res.statusCode,
+        durationMs: Date.now() - started,
+        username: req.authUser?.username,
+        message: capturedBody || `HTTP ${res.statusCode} در ${req.method} ${reqPath}`,
+        details: capturedBody ? { responseError: capturedBody } : undefined,
+      });
+    });
+
+    next();
+  });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -1441,6 +1495,54 @@ async function startServer() {
         console.error('[LabPoc:API] OCR test failed ->', result);
         res.status(502).json(result);
       }
+    }
+  );
+
+  app.get('/api/logs/', requireAuth, requireOperator, (req, res) => {
+    const settings = getLlmSettings();
+    const envStatus = getServerEnvStatus(settings);
+    const level = typeof req.query.level === 'string' ? req.query.level : undefined;
+    const source = typeof req.query.source === 'string' ? req.query.source : undefined;
+    const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const jobId = typeof req.query.jobId === 'string' ? req.query.jobId : undefined;
+    const rawLimit =
+      typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 250;
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 250;
+
+    const { logs, total } = querySystemLogs({
+      level,
+      source,
+      search,
+      jobId,
+      limit,
+    });
+
+    res.json({
+      logs,
+      total,
+      backendMode: 'express',
+      diagnostics: {
+        ocrEngine: settings.ocrEngine,
+        provider: settings.provider,
+        llmBaseUrl: settings.llmBaseUrl,
+        llmModel: settings.llmModel,
+        ocrModel: settings.ocrModel,
+        apiKeyEnvVar: envStatus.activeEnvVarName,
+        apiKeyConfigured: envStatus.customEnvConfigured,
+        azureKeyConfigured: envStatus.azureKeyConfigured,
+        googleVisionKeyConfigured: envStatus.googleVisionKeyConfigured,
+        localOcrKeyConfigured: envStatus.localOcrKeyConfigured,
+      },
+    });
+  });
+
+  app.delete(
+    '/api/logs/',
+    requireAuth,
+    requireOperator,
+    (req: AuthenticatedRequest, res) => {
+      clearSystemLogs(req.authUser?.username);
+      res.json({ ok: true });
     }
   );
 

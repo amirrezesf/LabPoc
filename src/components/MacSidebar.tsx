@@ -13,6 +13,7 @@ import {
   LayoutGrid,
   LogOut,
   Pill,
+  ScrollText,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -42,6 +43,7 @@ interface MacSidebarProps {
   onOpenBilling: () => void;
   onOpenUsers: () => void;
   onOpenSettings: () => void;
+  onOpenLogs: () => void;
   onNavigateHome: () => void;
   onLogout: () => void;
 }
@@ -79,6 +81,7 @@ export function MacSidebar({
   onOpenBilling,
   onOpenUsers,
   onOpenSettings,
+  onOpenLogs,
   onNavigateHome,
   onLogout,
 }: MacSidebarProps) {
@@ -389,6 +392,26 @@ export function MacSidebar({
                     aria-hidden="true"
                   />
                   <span>تنظیمات مدل و پرامپت</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenLogs}
+                className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                  activeScreen === 'logs'
+                    ? 'bg-white/90 text-teal-800 shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.95)]'
+                    : 'text-slate-700 hover:bg-white/45'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <ScrollText
+                    className={`h-4 w-4 ${
+                      activeScreen === 'logs' ? 'text-teal-700' : 'text-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>لاگ‌ها و عیب‌یابی</span>
                 </span>
               </button>
             </div>

@@ -11,6 +11,7 @@ import { OcrExtractionScreen } from './components/OcrExtractionScreen';
 import { OcrReviewScreen } from './components/OcrReviewScreen';
 import { ProcessingQueueScreen } from './components/ProcessingQueueScreen';
 import { ResultDetailScreen } from './components/ResultDetailScreen';
+import { SystemLogsScreen } from './components/SystemLogsScreen';
 import { type AppScreen, TopBar } from './components/TopBar';
 import { TrisomyPregnancyScreen } from './components/TrisomyPregnancyScreen';
 import { UsersManagementScreen } from './components/UsersManagementScreen';
@@ -424,6 +425,7 @@ export default function App() {
               onOpenBilling={() => setScreen('billing')}
               onOpenUsers={() => setScreen('users')}
               onOpenSettings={() => setScreen('settings')}
+              onOpenLogs={() => setScreen('logs')}
               onNavigateHome={() => {
                 setSelectedCategory('all');
                 setFilterMode('all');
@@ -444,6 +446,7 @@ export default function App() {
                 onNavigateBilling={() => setScreen('billing')}
                 onNavigateUsers={() => setScreen('users')}
                 onNavigateSettings={() => setScreen('settings')}
+                onNavigateLogs={() => setScreen('logs')}
                 onNavigateAdd={() => openAddScreen()}
                 onLogout={() => void handleLogout()}
               />
@@ -554,6 +557,10 @@ export default function App() {
 
                 {screen === 'settings' && currentUser.role === 'operator' && (
                   <AdminSettingsScreen />
+                )}
+
+                {screen === 'logs' && currentUser.role === 'operator' && (
+                  <SystemLogsScreen />
                 )}
               </main>
             </div>

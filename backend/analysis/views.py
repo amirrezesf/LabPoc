@@ -51,6 +51,7 @@ from .auth_utils import (
     verify_cookie_csrf,
     verify_refresh_token,
 )
+from .log_store import clear_system_logs, query_system_logs, record_system_log
 from .models import (
     DEFAULT_GENERAL_LAB_PROMPT,
     DEFAULT_TRISOMY_PROMPT,
@@ -951,6 +952,27 @@ def settings_test_llm(request):
             )
     except urllib.error.HTTPError as err:
         latency_ms = int((time.monotonic() - started) * 1000)
+        err_body = ""
+        try:
+            err_body = err.read().decode("utf-8", errors="replace")[:800]
+        except Exception:
+            pass
+        record_system_log(
+            level="error",
+            source="settings",
+            status_code=err.code,
+            duration_ms=latency_ms,
+            username=getattr(request.user, "username", None),
+            message=f"آزمون اتصال LLM ناموفق بود (HTTP {err.code})",
+            details={
+                "endpoint": endpoint,
+                "provider": provider,
+                "model": model,
+                "apiKeyEnvVar": env_var,
+                "hasEnvKey": bool(os.getenv(env_var, "").strip()),
+                "responseBody": err_body,
+            },
+        )
         return Response(
             {
                 "ok": False,
@@ -961,7 +983,14 @@ def settings_test_llm(request):
             },
             status=status.HTTP_502_BAD_GATEWAY,
         )
-    except Exception:
+    except Exception as exc:
+        record_system_log(
+            level="error",
+            source="settings",
+            username=getattr(request.user, "username", None),
+            message=f"خطا در برقراری ارتباط با سرور LLM: {exc}",
+            details={"endpoint": endpoint, "provider": provider, "model": model},
+        )
         return Response(
             {
                 "ok": False,
@@ -1130,6 +1159,19 @@ def settings_test_ocr(request):
 
         raise RuntimeError("موتور OCR انتخاب‌شده پشتیبانی نمی‌شود.")
     except urllib.error.HTTPError as err:
+        err_body = ""
+        try:
+            err_body = err.read().decode("utf-8", errors="replace")[:800]
+        except Exception:
+            pass
+        record_system_log(
+            level="error",
+            source="ocr",
+            status_code=err.code,
+            username=getattr(request.user, "username", None),
+            message=f"آزمون اتصال OCR ({engine}) ناموفق بود (HTTP {err.code})",
+            details={"ocrEngine": engine, "responseBody": err_body},
+        )
         return Response(
             {
                 "ok": False,
@@ -1139,6 +1181,13 @@ def settings_test_ocr(request):
             status=status.HTTP_502_BAD_GATEWAY,
         )
     except Exception as exc:
+        record_system_log(
+            level="error",
+            source="ocr",
+            username=getattr(request.user, "username", None),
+            message=f"آزمون اتصال OCR ({engine}) ناموفق بود: {exc}",
+            details={"ocrEngine": engine},
+        )
         return Response(
             {
                 "ok": False,
@@ -1147,6 +1196,63 @@ def settings_test_ocr(request):
             },
             status=status.HTTP_502_BAD_GATEWAY,
         )
+
+
+# =============================================================================
+# OPERATOR SYSTEM LOGS & DIAGNOSTICS
+# =============================================================================
+
+
+@api_view(["GET", "DELETE"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def logs_view(request):
+    if request.method == "DELETE":
+        clear_system_logs(actor_username=getattr(request.user, "username", None))
+        return Response({"ok": True})
+
+    cfg = _get_or_create_settings_config()
+    env_var = cfg.api_key_env_var or "LLM_API_KEY"
+    azure_env = cfg.azure_doc_key_env_var or "AZURE_DOCUMENT_INTELLIGENCE_KEY"
+    google_env = cfg.google_vision_key_env_var or "GOOGLE_CLOUD_VISION_API_KEY"
+    local_env = cfg.local_ocr_key_env_var or "LOCAL_OCR_API_KEY"
+
+    level = request.query_params.get("level")
+    source = request.query_params.get("source")
+    search = request.query_params.get("q")
+    job_id = request.query_params.get("jobId")
+    try:
+        limit = int(request.query_params.get("limit") or 250)
+    except ValueError:
+        limit = 250
+
+    items, total = query_system_logs(
+        level=level,
+        source=source,
+        search=search,
+        job_id=job_id,
+        limit=limit,
+    )
+
+    return Response(
+        {
+            "logs": items,
+            "total": total,
+            "backendMode": "django",
+            "diagnostics": {
+                "ocrEngine": cfg.ocr_engine,
+                "provider": cfg.provider,
+                "llmBaseUrl": cfg.base_url or getattr(settings, "LLM_BASE_URL", ""),
+                "llmModel": cfg.model_name,
+                "ocrModel": cfg.ocr_model or cfg.model_name,
+                "apiKeyEnvVar": env_var,
+                "apiKeyConfigured": bool(os.getenv(env_var, "").strip()),
+                "azureKeyConfigured": bool(os.getenv(azure_env, "").strip()),
+                "googleVisionKeyConfigured": bool(os.getenv(google_env, "").strip()),
+                "localOcrKeyConfigured": bool(os.getenv(local_env, "").strip()),
+            },
+        }
+    )
 
 
 # =============================================================================

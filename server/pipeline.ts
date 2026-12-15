@@ -31,6 +31,7 @@ import {
   renderGeneralPromptTemplate,
   renderTrisomyPromptTemplate,
 } from './settingsStore.ts';
+import { recordSystemLog } from './logStore.ts';
 
 type BroadcastFn = (jobId: string, event: JobWsEvent) => void;
 
@@ -1075,6 +1076,23 @@ async function callOpenAiJsonCompletion(
           savedPath,
           body: errBody.slice(0, 800),
         });
+        recordSystemLog({
+          level: 'error',
+          source: 'llm',
+          jobId,
+          statusCode: res.status,
+          durationMs: elapsedMs,
+          message: `خطای HTTP ${res.status} از سرور مدل (${analysisModel})`,
+          details: {
+            endpointUrl,
+            model: analysisModel,
+            apiKeyEnvVar: settings.apiKeyEnvVar || 'LLM_API_KEY',
+            hasApiKey: apiKey !== 'not-needed',
+            statusCode: res.status,
+            responseBody: errBody.slice(0, 1200),
+            savedPath,
+          },
+        });
         throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
       }
     }
@@ -1098,6 +1116,23 @@ async function callOpenAiJsonCompletion(
         elapsedMs,
         savedPath,
         body: errBody.slice(0, 800),
+      });
+      recordSystemLog({
+        level: 'error',
+        source: 'llm',
+        jobId,
+        statusCode: res.status,
+        durationMs: elapsedMs,
+        message: `خطای HTTP ${res.status} از سرور مدل (${analysisModel})`,
+        details: {
+          endpointUrl,
+          model: analysisModel,
+          apiKeyEnvVar: settings.apiKeyEnvVar || 'LLM_API_KEY',
+          hasApiKey: apiKey !== 'not-needed',
+          statusCode: res.status,
+          responseBody: errBody.slice(0, 1200),
+          savedPath,
+        },
       });
       throw new Error(`خطا در ارتباط با سرور مدل (${res.status})`);
     }
@@ -1268,6 +1303,14 @@ function handlePipelineError(
 
   console.error('[LabPoc:PipelineError]', { jobId, rawMsg, friendlyMsg });
   console.error(err);
+  recordSystemLog({
+    level: 'error',
+    source: 'pipeline',
+    jobId,
+    message: friendlyMsg,
+    details: { rawError: rawMsg },
+    traceback: err instanceof Error ? err.stack : undefined,
+  });
 
   const failedJob = updateJobRecord(jobId, (prev) => ({
     ...prev,

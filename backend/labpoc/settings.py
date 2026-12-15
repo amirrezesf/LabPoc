@@ -35,6 +35,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "analysis.middleware.ApiDiagnosticsLoggingMiddleware",
 ]
 
 ROOT_URLCONF = "labpoc.urls"
@@ -140,16 +141,25 @@ LOGGING = {
             "class": "logging.StreamHandler",
             "formatter": "labpoc",
         },
+        "system_jsonl": {
+            "class": "analysis.log_store.LabPocSystemLogHandler",
+            "level": "INFO",
+        },
     },
     "loggers": {
         "analysis": {
-            "handlers": ["console"],
+            "handlers": ["console", "system_jsonl"],
             "level": "INFO",
             "propagate": False,
         },
         "labpoc": {
-            "handlers": ["console"],
+            "handlers": ["console", "system_jsonl"],
             "level": "INFO",
+            "propagate": False,
+        },
+        "django.request": {
+            "handlers": ["console", "system_jsonl"],
+            "level": "WARNING",
             "propagate": False,
         },
     },
