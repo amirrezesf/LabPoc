@@ -52,6 +52,7 @@ from .auth_utils import (
     verify_refresh_token,
 )
 from .log_store import clear_system_logs, query_system_logs, record_system_log
+from .net_utils import open_url
 from .models import (
     DEFAULT_GENERAL_LAB_PROMPT,
     DEFAULT_TRISOMY_PROMPT,
@@ -939,7 +940,7 @@ def settings_test_llm(request):
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=12):
+        with open_url(req, timeout=12):
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(
                 {
@@ -1042,7 +1043,7 @@ def settings_test_ocr(request):
                 headers={"Authorization": f"Bearer {api_key}"},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=12):
+            with open_url(req, timeout=12):
                 pass
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(
@@ -1082,7 +1083,7 @@ def settings_test_ocr(request):
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=20):
+            with open_url(req, timeout=20):
                 pass
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(
@@ -1108,7 +1109,7 @@ def settings_test_ocr(request):
                 headers={"Ocp-Apim-Subscription-Key": api_key},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=12):
+            with open_url(req, timeout=12):
                 pass
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(
@@ -1145,7 +1146,7 @@ def settings_test_ocr(request):
                 headers={"Content-Type": "application/json", "X-Goog-Api-Key": api_key},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15):
+            with open_url(req, timeout=15):
                 pass
             latency_ms = int((time.monotonic() - started) * 1000)
             return Response(

@@ -20,6 +20,7 @@ from PIL import Image, ImageFilter, ImageStat
 import pytesseract
 
 from .log_store import record_system_log
+from .net_utils import open_url, should_bypass_proxy
 
 from .models import (
     DEFAULT_GENERAL_LAB_PROMPT,
@@ -223,7 +224,7 @@ def _extract_completion_json(completion: Any, job_id: str) -> tuple[dict[str, An
 
 def _urlopen_json(req: urllib.request.Request, timeout: int, label: str) -> tuple[dict, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return (json.loads(raw) if raw.strip() else {}), resp.headers
     except urllib.error.HTTPError as err:
@@ -448,13 +449,55 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
             )
             rendered_prompt = _render_general_prompt(prompt_template, job, combined_ocr)
 
+        bypass_proxy = should_bypass_proxy(base_url)
+
+        def _make_openai_client(force_direct: bool):
+            http_cli = None
+            if force_direct:
+                try:
+                    import httpx
+
+                    http_cli = httpx.Client(trust_env=False, timeout=timeout_sec)
+                except Exception:
+                    http_cli = None
+            cli = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=timeout_sec,
+                **({"http_client": http_cli} if http_cli is not None else {}),
+            )
+            return cli, http_cli
+
+        def _run_chat_completion(cli: OpenAI):
+            try:
+                return cli.chat.completions.create(
+                    model=model_name,
+                    temperature=temperature,
+                    messages=messages_payload,
+                    response_format={"type": "json_object"},
+                )
+            except APIStatusError as status_exc:
+                if status_exc.status_code == 400 and "response_format" in str(status_exc).lower():
+                    logger.warning(
+                        "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
+                        job_id,
+                        status_exc,
+                    )
+                    return cli.chat.completions.create(
+                        model=model_name,
+                        temperature=temperature,
+                        messages=messages_payload,
+                    )
+                raise
+
         logger.info(
-            "[job=%s] Calling LLM -> base_url=%s model=%s api_key_env=%s has_env_key=%s is_trisomy=%s ocr_chars=%d",
+            "[job=%s] Calling LLM -> base_url=%s model=%s api_key_env=%s has_env_key=%s bypass_proxy=%s is_trisomy=%s ocr_chars=%d",
             job_id,
             base_url,
             model_name,
             env_var,
             bool(env_key_value),
+            bypass_proxy,
             is_trisomy,
             len(combined_ocr),
         )
@@ -469,6 +512,7 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                 "apiKeyEnvVar": env_var,
                 "hasEnvKey": bool(env_key_value),
                 "usingFallbackKey": not bool(env_key_value),
+                "bypassProxy": bypass_proxy,
                 "temperature": temperature,
                 "timeoutSeconds": timeout_sec,
                 "isTrisomy": is_trisomy,
@@ -476,7 +520,6 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
                 "promptChars": len(rendered_prompt),
             },
         )
-        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_sec)
         job.stage = "ai_insights"
         job.progress = 85
         job.save(update_fields=["stage", "progress", "updated_at"])
@@ -491,101 +534,123 @@ def process_lab_report_job(self, job_id: str, ai_only: bool = False) -> None:
         ]
 
         llm_started = time.monotonic()
+        client, http_client = _make_openai_client(bypass_proxy)
         try:
             try:
+                completion = None
+                try:
+                    completion = _run_chat_completion(client)
+                except APIStatusError as first_err:
+                    first_resp = getattr(first_err, "response", None)
+                    first_text = ""
+                    if first_resp is not None:
+                        try:
+                            first_text = (first_resp.text or "")[:1500]
+                        except Exception:
+                            first_text = ""
+                    # If system HTTP proxy blocked the target port (HTTP 403), retry directly without proxy
+                    if (
+                        first_err.status_code == 403
+                        and not bypass_proxy
+                        and "proxy" in (first_text or "").lower()
+                    ):
+                        record_system_log(
+                            level="warn",
+                            source="llm",
+                            job_id=str(job_id),
+                            status_code=403,
+                            message="پروکسی سیستم پورت سرور مدل را مسدود کرد؛ تلاش مجدد مستقیم بدون پروکسی...",
+                            details={"baseUrl": base_url, "proxyResponse": first_text[:400]},
+                        )
+                        if http_client is not None:
+                            http_client.close()
+                        bypass_proxy = True
+                        client, http_client = _make_openai_client(True)
+                        completion = _run_chat_completion(client)
+                    else:
+                        raise
+            except APIStatusError as api_err:
+                resp = getattr(api_err, "response", None)
+                resp_text = ""
+                safe_headers: dict[str, str] = {}
+                if resp is not None:
+                    try:
+                        resp_text = (resp.text or "")[:1500]
+                    except Exception:
+                        resp_text = ""
+                    for h_name in ("server", "cf-ray", "content-type", "x-request-id", "www-authenticate"):
+                        h_val = resp.headers.get(h_name)
+                        if h_val:
+                            safe_headers[h_name] = h_val
+
+                duration_ms = int((time.monotonic() - llm_started) * 1000)
+                record_system_log(
+                    level="error",
+                    source="llm",
+                    job_id=str(job_id),
+                    status_code=api_err.status_code,
+                    duration_ms=duration_ms,
+                    message=f"خطای HTTP {api_err.status_code} از سرور مدل ({model_name})",
+                    details={
+                        "baseUrl": base_url,
+                        "model": model_name,
+                        "apiKeyEnvVar": env_var,
+                        "hasEnvKey": bool(env_key_value),
+                        "usingFallbackKey": not bool(env_key_value),
+                        "bypassProxy": bypass_proxy,
+                        "statusCode": api_err.status_code,
+                        "responseBody": resp_text or str(getattr(api_err, "body", "") or api_err),
+                        "responseHeaders": safe_headers,
+                    },
+                    traceback_text=tb_module.format_exc(),
+                )
+                snippet = (resp_text or str(api_err)).strip().replace("\n", " ")[:220]
+                if api_err.status_code == 403:
+                    raise RuntimeError(
+                        f"خطای دسترسی از سرور مدل (HTTP 403): {snippet} — متغیر محیطی {env_var}، پروکسی سیستم و آدرس سرور را بررسی کنید."
+                    ) from api_err
+                raise RuntimeError(f"خطای سرور مدل (HTTP {api_err.status_code}): {snippet}") from api_err
+            except (APIConnectionError, APITimeoutError) as net_err:
+                duration_ms = int((time.monotonic() - llm_started) * 1000)
+                record_system_log(
+                    level="error",
+                    source="llm",
+                    job_id=str(job_id),
+                    duration_ms=duration_ms,
+                    message=f"خطای شبکه/اتصال به سرور مدل: {net_err}",
+                    details={
+                        "baseUrl": base_url,
+                        "model": model_name,
+                        "apiKeyEnvVar": env_var,
+                        "hasEnvKey": bool(env_key_value),
+                        "bypassProxy": bypass_proxy,
+                        "errorType": type(net_err).__name__,
+                    },
+                    traceback_text=tb_module.format_exc(),
+                )
+                raise
+
+            result_json, empty_err = _extract_completion_json(completion, job_id)
+            if result_json is None:
+                logger.warning(
+                    "[job=%s] Empty/null LLM content (%s); retrying once without response_format=json_object",
+                    job_id,
+                    empty_err,
+                )
                 completion = client.chat.completions.create(
                     model=model_name,
                     temperature=temperature,
                     messages=messages_payload,
-                    response_format={"type": "json_object"},
                 )
-            except APIStatusError as status_exc:
-                if status_exc.status_code == 400 and "response_format" in str(status_exc).lower():
-                    logger.warning(
-                        "[job=%s] Provider rejected response_format=json_object, retrying without it: %s",
-                        job_id,
-                        status_exc,
-                    )
-                    completion = client.chat.completions.create(
-                        model=model_name,
-                        temperature=temperature,
-                        messages=messages_payload,
-                    )
-                else:
-                    raise
-        except APIStatusError as api_err:
-            duration_ms = int((time.monotonic() - llm_started) * 1000)
-            resp = getattr(api_err, "response", None)
-            resp_text = ""
-            safe_headers: dict[str, str] = {}
-            if resp is not None:
+                result_json, retry_err = _extract_completion_json(completion, job_id)
+                if result_json is None:
+                    raise ValueError(retry_err or empty_err or "مدل پاسخ معتبری برنگرداند.")
+        finally:
+            if http_client is not None:
                 try:
-                    resp_text = (resp.text or "")[:1500]
+                    http_client.close()
                 except Exception:
-                    resp_text = ""
-                for h_name in ("server", "cf-ray", "content-type", "x-request-id", "www-authenticate"):
-                    h_val = resp.headers.get(h_name)
-                    if h_val:
-                        safe_headers[h_name] = h_val
-            record_system_log(
-                level="error",
-                source="llm",
-                job_id=str(job_id),
-                status_code=api_err.status_code,
-                duration_ms=duration_ms,
-                message=f"خطای HTTP {api_err.status_code} از سرور مدل ({model_name})",
-                details={
-                    "baseUrl": base_url,
-                    "model": model_name,
-                    "apiKeyEnvVar": env_var,
-                    "hasEnvKey": bool(env_key_value),
-                    "usingFallbackKey": not bool(env_key_value),
-                    "statusCode": api_err.status_code,
-                    "responseBody": resp_text or str(getattr(api_err, "body", "") or api_err),
-                    "responseHeaders": safe_headers,
-                },
-                traceback_text=tb_module.format_exc(),
-            )
-            snippet = (resp_text or str(api_err)).strip().replace("\n", " ")[:220]
-            if api_err.status_code == 403:
-                raise RuntimeError(
-                    f"خطای دسترسی از سرور مدل (HTTP 403): {snippet} — متغیر محیطی {env_var}، آدرس سرور و مجوز مدل را بررسی کنید (جزئیات در صفحه لاگ‌ها ثبت شد)."
-                ) from api_err
-            raise RuntimeError(f"خطای سرور مدل (HTTP {api_err.status_code}): {snippet}") from api_err
-        except (APIConnectionError, APITimeoutError) as net_err:
-            duration_ms = int((time.monotonic() - llm_started) * 1000)
-            record_system_log(
-                level="error",
-                source="llm",
-                job_id=str(job_id),
-                duration_ms=duration_ms,
-                message=f"خطای شبکه/اتصال به سرور مدل: {net_err}",
-                details={
-                    "baseUrl": base_url,
-                    "model": model_name,
-                    "apiKeyEnvVar": env_var,
-                    "hasEnvKey": bool(env_key_value),
-                    "errorType": type(net_err).__name__,
-                },
-                traceback_text=tb_module.format_exc(),
-            )
-            raise
-
-        result_json, empty_err = _extract_completion_json(completion, job_id)
-        if result_json is None:
-            logger.warning(
-                "[job=%s] Empty/null LLM content (%s); retrying once without response_format=json_object",
-                job_id,
-                empty_err,
-            )
-            completion = client.chat.completions.create(
-                model=model_name,
-                temperature=temperature,
-                messages=messages_payload,
-            )
-            result_json, retry_err = _extract_completion_json(completion, job_id)
-            if result_json is None:
-                raise ValueError(retry_err or empty_err or "مدل پاسخ معتبری برنگرداند.")
+                    pass
         if is_trisomy:
             all_rows = list(result_json.get("main_results") or []) + list(result_json.get("additional_results") or [])
             high_count = sum(1 for r in all_rows if r.get("risk_category") == "high_risk")
