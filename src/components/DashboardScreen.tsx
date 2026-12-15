@@ -14,7 +14,6 @@ import {
   ChevronDown,
   ChevronLeft,
   Clock,
-  FileText,
   Filter,
   Plus,
   Sparkles,
@@ -58,7 +57,6 @@ export function DashboardScreen({
   onSelectJob,
 }: DashboardScreenProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [imgError, setImgError] = useState(false);
 
   const { categoryCounts, activeQueueCount, failedCount } = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -156,19 +154,225 @@ export function DashboardScreen({
     return (
       <section className="flex min-h-[calc(100vh-10rem)] flex-col items-center justify-center px-4 py-12 text-center sm:px-6">
         <GlassCard className="w-full max-w-md overflow-hidden rounded-2xl p-6">
-          {!imgError ? (
-            <img
-              src="/src/assets/images/lab_desk_minimalist_hero_1797354672224.jpg"
-              alt="تصویر میز آزمایشگاه و پرونده پزشکی"
-              referrerPolicy="no-referrer"
-              onError={() => setImgError(true)}
-              className="mx-auto aspect-[4/3] w-full rounded-xl object-cover"
-            />
-          ) : (
-            <div className="lab-glass-well mx-auto flex aspect-[4/3] w-full flex-col items-center justify-center rounded-xl text-teal-700">
-              <FileText className="h-14 w-14 stroke-[1.5]" aria-hidden="true" />
-            </div>
-          )}
+          <div
+            className="lab-glass-well mx-auto flex h-44 w-full items-center justify-center rounded-xl"
+            aria-hidden="true"
+          >
+            <svg
+              viewBox="0 0 180 132"
+              className="h-32 w-44 overflow-visible"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              <defs>
+                <linearGradient
+                  id="lab-scan-glow"
+                  x1="0"
+                  y1="0"
+                  x2="0"
+                  y2="1"
+                >
+                  <stop offset="0%" stopColor="#0f766e" stopOpacity="0" />
+                  <stop offset="100%" stopColor="#14b8a6" stopOpacity="0.24" />
+                </linearGradient>
+                <linearGradient
+                  id="lab-sheet-fill"
+                  x1="0"
+                  y1="0"
+                  x2="1"
+                  y2="1"
+                >
+                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.98" />
+                  <stop offset="100%" stopColor="#f0fdfa" stopOpacity="0.92" />
+                </linearGradient>
+                <clipPath id="lab-sheet-clip">
+                  <rect x="46" y="18" width="88" height="96" rx="10" />
+                </clipPath>
+              </defs>
+
+              {/* Corner scanner viewfinder brackets */}
+              <path
+                d="M34 32V20C34 15.5817 37.5817 12 42 12H54"
+                stroke="#0f766e"
+                strokeOpacity="0.45"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+              <path
+                d="M146 32V20C146 15.5817 142.418 12 138 12H126"
+                stroke="#0f766e"
+                strokeOpacity="0.45"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+              <path
+                d="M34 100V112C34 116.418 37.5817 120 42 120H54"
+                stroke="#0f766e"
+                strokeOpacity="0.45"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+              <path
+                d="M146 100V112C146 116.418 142.418 120 138 120H126"
+                stroke="#0f766e"
+                strokeOpacity="0.45"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+
+              {/* Floating Lab Report Sheet */}
+              <g className="lab-empty-doc-float">
+                <rect
+                  x="46"
+                  y="18"
+                  width="88"
+                  height="96"
+                  rx="10"
+                  fill="url(#lab-sheet-fill)"
+                  stroke="#0f766e"
+                  strokeOpacity="0.22"
+                  strokeWidth="1.5"
+                />
+
+                {/* Clinical cross header badge */}
+                <rect
+                  x="58"
+                  y="30"
+                  width="18"
+                  height="18"
+                  rx="5"
+                  fill="#0f766e"
+                  fillOpacity="0.12"
+                />
+                <path
+                  d="M67 34.5V43.5M62.5 39H71.5"
+                  stroke="#0f766e"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                />
+
+                {/* Header lines */}
+                <rect
+                  x="82"
+                  y="33"
+                  width="38"
+                  height="4.5"
+                  rx="2.25"
+                  fill="#0f172a"
+                  fillOpacity="0.22"
+                />
+                <rect
+                  x="82"
+                  y="41.5"
+                  width="24"
+                  height="3.5"
+                  rx="1.75"
+                  fill="#0f766e"
+                  fillOpacity="0.35"
+                />
+
+                {/* Divider */}
+                <line
+                  x1="58"
+                  y1="56"
+                  x2="122"
+                  y2="56"
+                  stroke="#0f172a"
+                  strokeOpacity="0.08"
+                  strokeWidth="1"
+                />
+
+                {/* Biomarker rows */}
+                <rect
+                  x="58"
+                  y="64"
+                  width="32"
+                  height="4"
+                  rx="2"
+                  fill="#0f172a"
+                  fillOpacity="0.16"
+                />
+                <rect
+                  x="102"
+                  y="64"
+                  width="20"
+                  height="4"
+                  rx="2"
+                  fill="#0f766e"
+                  fillOpacity="0.45"
+                />
+
+                <rect
+                  x="58"
+                  y="76"
+                  width="38"
+                  height="4"
+                  rx="2"
+                  fill="#0f172a"
+                  fillOpacity="0.14"
+                />
+                <rect
+                  x="106"
+                  y="76"
+                  width="16"
+                  height="4"
+                  rx="2"
+                  fill="#0f766e"
+                  fillOpacity="0.32"
+                />
+
+                <rect
+                  x="58"
+                  y="88"
+                  width="28"
+                  height="4"
+                  rx="2"
+                  fill="#0f172a"
+                  fillOpacity="0.14"
+                />
+                <rect
+                  x="100"
+                  y="88"
+                  width="22"
+                  height="4"
+                  rx="2"
+                  fill="#0f766e"
+                  fillOpacity="0.45"
+                />
+
+                {/* Mini pulse line */}
+                <path
+                  d="M58 102H74L78 96L83 106L87 99L91 102H122"
+                  stroke="#0f766e"
+                  strokeOpacity="0.5"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+
+                {/* Animated OCR Scan Beam clipped inside sheet */}
+                <g clipPath="url(#lab-sheet-clip)">
+                  <g className="lab-empty-scan-beam">
+                    <rect
+                      x="46"
+                      y="18"
+                      width="88"
+                      height="20"
+                      fill="url(#lab-scan-glow)"
+                    />
+                    <line
+                      x1="46"
+                      y1="38"
+                      x2="134"
+                      y2="38"
+                      stroke="#0d9488"
+                      strokeWidth="2"
+                    />
+                  </g>
+                </g>
+              </g>
+            </svg>
+          </div>
 
           <h1 className="mt-6 text-xl font-bold text-slate-900 sm:text-2xl">
             اولین برگه آزمایش خود را ثبت کنید
