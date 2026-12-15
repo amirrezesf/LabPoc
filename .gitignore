@@ -9,3 +9,4 @@ coverage/
 data/
 staticfiles/
 .venv/
+*.sqlite3
