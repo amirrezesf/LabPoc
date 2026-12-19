@@ -38,6 +38,7 @@ import type {
   SettingsResponse,
   SetupStatusResponse,
   TestConnectionResponse,
+  TorchInstallStatus,
   UserPublic,
 } from '../types/lab';
 import { apiFetch, setApiAuthToken } from '../utils/apiClient';
@@ -278,6 +279,10 @@ export function SetupWizardScreen({
   const [checkingModel, setCheckingModel] = useState(false);
   const [startingDownload, setStartingDownload] = useState(false);
 
+  // PyTorch GPU install sub-step state
+  const [torchStatus, setTorchStatus] = useState<TorchInstallStatus | null>(null);
+  const [startingTorchInstall, setStartingTorchInstall] = useState(false);
+
   // LLM connection test state
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<TestConnectionResponse | null>(
@@ -285,7 +290,9 @@ export function SetupWizardScreen({
   );
 
   const pollTimerRef = useRef<number | null>(null);
+  const torchPollRef = useRef<number | null>(null);
   const prevModelPhaseRef = useRef<string | null>(null);
+  const prevTorchPhaseRef = useRef<string | null>(null);
 
   // Load current settings from server once an operator session is available
   useEffect(() => {
@@ -354,7 +361,11 @@ export function SetupWizardScreen({
           return null;
         }
         setModelStatus(data);
-        if (!data.cudaAvailable) {
+        if (data.torchInstall) {
+          setTorchStatus(data.torchInstall);
+          prevTorchPhaseRef.current = data.torchInstall.status;
+        }
+        if (!data.gpuHardwareAvailable && !data.cudaAvailable) {
           setLocalOcrUseGpu(false);
         }
         const prevPhase = prevModelPhaseRef.current;
@@ -387,6 +398,77 @@ export function SetupWizardScreen({
     [isOperatorReady, localOcrUrl, localOcrKeyEnvVar]
   );
 
+  const checkTorchInstallStatus = useCallback(async () => {
+    if (!isOperatorReady) return null;
+    try {
+      const res = await apiFetch('/api/setup/ocr-torch/status/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          localOcrUrl: localOcrUrl.trim(),
+          localOcrKeyEnvVar: localOcrKeyEnvVar.trim(),
+        }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as TorchInstallStatus;
+      setTorchStatus(data);
+      const prev = prevTorchPhaseRef.current;
+      prevTorchPhaseRef.current = data.status;
+      if (
+        prev &&
+        (prev === 'checking' || prev === 'downloading' || prev === 'installing') &&
+        data.status === 'ready'
+      ) {
+        if (data.restartRequired) {
+          toast.info('نسخه GPU PyTorch نصب شد. برای فعال‌سازی CUDA سرویس ocr-service را ری‌استارت کنید.');
+        } else {
+          toast.success('نسخه GPU PyTorch با موفقیت نصب و آماده استفاده شد.');
+        }
+        void checkOcrModelStatus(true);
+      } else if (
+        prev &&
+        (prev === 'checking' || prev === 'downloading' || prev === 'installing') &&
+        data.status === 'error'
+      ) {
+        toast.error(data.error || 'نصب نسخه GPU PyTorch با خطا مواجه شد.');
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  }, [isOperatorReady, localOcrUrl, localOcrKeyEnvVar, checkOcrModelStatus]);
+
+  const handleInstallTorchGpu = useCallback(async () => {
+    setStartingTorchInstall(true);
+    try {
+      const res = await apiFetch('/api/setup/ocr-torch/install/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          localOcrUrl: localOcrUrl.trim(),
+          localOcrKeyEnvVar: localOcrKeyEnvVar.trim(),
+          variant: 'cu124',
+        }),
+      });
+      const data = (await res.json()) as TorchInstallStatus & { error?: string };
+      if (data && typeof data.status === 'string') {
+        setTorchStatus(data);
+        prevTorchPhaseRef.current = data.status;
+      }
+      if (!res.ok) {
+        toast.error(
+          data.error || 'شروع نصب نسخه GPU PyTorch با خطا مواجه شد.'
+        );
+        return;
+      }
+      toast.info('دانلود و نصب نسخه GPU PyTorch آغاز شد...');
+    } catch {
+      toast.error('خطا در ارسال درخواست نصب PyTorch GPU به سرور.');
+    } finally {
+      setStartingTorchInstall(false);
+    }
+  }, [localOcrUrl, localOcrKeyEnvVar]);
+
   // Run initial OCR service check after operator is authenticated and config loads
   useEffect(() => {
     if (isOperatorReady && !loadingConfig) {
@@ -394,11 +476,17 @@ export function SetupWizardScreen({
     }
   }, [isOperatorReady, loadingConfig, checkOcrModelStatus]);
 
-  // Real-time polling while downloading / checking / loading
+  // Real-time polling while downloading / checking / loading model
   const isModelActive =
     modelStatus?.status === 'checking' ||
     modelStatus?.status === 'downloading' ||
     modelStatus?.status === 'loading';
+
+  // Real-time polling while installing CUDA PyTorch
+  const isTorchInstalling =
+    torchStatus?.status === 'checking' ||
+    torchStatus?.status === 'downloading' ||
+    torchStatus?.status === 'installing';
 
   useEffect(() => {
     if (!isModelActive) {
@@ -420,6 +508,41 @@ export function SetupWizardScreen({
       }
     };
   }, [isModelActive, checkOcrModelStatus]);
+
+  useEffect(() => {
+    if (!isTorchInstalling) {
+      if (torchPollRef.current !== null) {
+        window.clearInterval(torchPollRef.current);
+        torchPollRef.current = null;
+      }
+      return;
+    }
+
+    torchPollRef.current = window.setInterval(() => {
+      void checkTorchInstallStatus();
+    }, 1500);
+
+    return () => {
+      if (torchPollRef.current !== null) {
+        window.clearInterval(torchPollRef.current);
+        torchPollRef.current = null;
+      }
+    };
+  }, [isTorchInstalling, checkTorchInstallStatus]);
+
+  const handleToggleGpu = (checked: boolean) => {
+    setLocalOcrUseGpu(checked);
+    if (
+      checked &&
+      modelStatus?.gpuHardwareAvailable &&
+      !modelStatus?.cudaAvailable &&
+      !isTorchInstalling &&
+      !startingTorchInstall &&
+      !torchStatus?.restartRequired
+    ) {
+      void handleInstallTorchGpu();
+    }
+  };
 
   const handleStartDownload = async () => {
     setStartingDownload(true);
@@ -1181,32 +1304,156 @@ export function SetupWizardScreen({
                   </div>
                 </div>
 
-                {modelStatus?.cudaAvailable ? (
-                  <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-900/8 pt-3.5">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-900">
-                        استفاده از کارت گرافیک (CUDA / GPU)
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        شتاب‌دهنده شناسایی‌شده:{' '}
-                        <span dir="ltr" className="font-mono text-slate-700">
-                          {modelStatus.cudaDeviceName || 'CUDA'}
-                        </span>
-                        {modelStatus.torchVariant ? (
-                          <>
-                            {' '}· نسخه PyTorch:{' '}
-                            <span dir="ltr" className="font-mono text-slate-700">
-                              {modelStatus.torchVariant}
+                {modelStatus?.gpuHardwareAvailable || modelStatus?.cudaAvailable ? (
+                  <div className="space-y-3 border-t border-slate-900/8 pt-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900">
+                          استفاده از کارت گرافیک (CUDA / GPU)
+                        </div>
+                        <p className="text-[11px] text-slate-500">
+                          شتاب‌دهنده شناسایی‌شده:{' '}
+                          <span dir="ltr" className="font-mono text-slate-700">
+                            {modelStatus.cudaDeviceName || 'NVIDIA GPU'}
+                          </span>
+                          {modelStatus.cudaAvailable ? (
+                            <span className="font-semibold text-emerald-700">
+                              {' '}· PyTorch CUDA فعال ({modelStatus.torchVariant || 'cuda'})
                             </span>
-                          </>
-                        ) : null}
-                      </p>
+                          ) : (
+                            <span>
+                              {' '}· نسخه فعلی PyTorch:{' '}
+                              <span dir="ltr" className="font-mono text-slate-700">
+                                {modelStatus.torchVariant || 'cpu'}
+                              </span>
+                              {' '}— با فعال‌سازی، نسخه GPU دانلود و نصب می‌شود
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <Switch
+                        aria-label="استفاده از GPU برای مدل Granite Docling V2"
+                        checked={localOcrUseGpu}
+                        disabled={isTorchInstalling || startingTorchInstall}
+                        onCheckedChange={handleToggleGpu}
+                      />
                     </div>
-                    <Switch
-                      aria-label="استفاده از GPU برای مدل Granite Docling V2"
-                      checked={localOcrUseGpu}
-                      onCheckedChange={setLocalOcrUseGpu}
-                    />
+
+                    {/* Inline PyTorch CUDA installer progress panel */}
+                    {(isTorchInstalling ||
+                      startingTorchInstall ||
+                      torchStatus?.status === 'error' ||
+                      torchStatus?.restartRequired ||
+                      (localOcrUseGpu && !modelStatus.cudaAvailable)) && (
+                      <div className="rounded-xl border border-teal-700/20 bg-teal-50/50 p-3.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-start gap-2">
+                            {isTorchInstalling || startingTorchInstall ? (
+                              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-teal-700" strokeWidth={1.6} aria-hidden="true" />
+                            ) : torchStatus?.status === 'error' ? (
+                              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" strokeWidth={1.6} aria-hidden="true" />
+                            ) : torchStatus?.restartRequired ? (
+                              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" strokeWidth={1.6} aria-hidden="true" />
+                            ) : (
+                              <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-teal-700" strokeWidth={1.6} aria-hidden="true" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900">
+                                نصب نسخه GPU PyTorch (CUDA 12.4)
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-slate-600">
+                                {torchStatus?.phaseFa ||
+                                  'برای استفاده از کارت گرافیک، بسته GPU PyTorch (حدود ۲.۵ گیگابایت) نصب خواهد شد.'}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="shrink-0 text-xs font-bold text-slate-900 tabular-nums">
+                            {toPersianDigits(torchStatus?.progress ?? 0)}٪
+                          </span>
+                        </div>
+
+                        <div
+                          role="progressbar"
+                          aria-label="پیشرفت نصب نسخه GPU PyTorch"
+                          aria-valuenow={torchStatus?.progress ?? 0}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-200/90"
+                        >
+                          <div
+                            className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                              torchStatus?.status === 'error'
+                                ? 'bg-rose-600'
+                                : torchStatus?.restartRequired
+                                  ? 'bg-amber-500'
+                                  : torchStatus?.status === 'ready'
+                                    ? 'bg-emerald-600'
+                                    : 'bg-teal-700'
+                            }`}
+                            style={{
+                              width: `${Math.max(0, Math.min(100, torchStatus?.progress ?? 0))}%`,
+                            }}
+                          />
+                        </div>
+
+                        {/* Real byte-level progress metrics */}
+                        {torchStatus && (torchStatus.totalBytes > 0 || torchStatus.filesTotal > 0 || torchStatus.speedBps > 0) && (
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-600 tabular-nums">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                              {torchStatus.totalBytes > 0 && (
+                                <span>
+                                  حجم: {formatBytes(torchStatus.downloadedBytes)} از{' '}
+                                  {formatBytes(torchStatus.totalBytes)}
+                                </span>
+                              )}
+                              {torchStatus.filesTotal > 0 && (
+                                <span>
+                                  بسته‌ها: {toPersianDigits(torchStatus.filesCompleted)} /{' '}
+                                  {toPersianDigits(torchStatus.filesTotal)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-3">
+                              {torchStatus.speedBps > 0 && (
+                                <span>سرعت: {formatSpeed(torchStatus.speedBps)}</span>
+                              )}
+                              {torchStatus.etaSeconds !== null && torchStatus.etaSeconds > 0 && (
+                                <span>زمان باقی‌مانده: {formatEta(torchStatus.etaSeconds)}</span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {(torchStatus?.currentFile || torchStatus?.currentLine) && isTorchInstalling && (
+                          <div className="mt-1.5 truncate text-[10px] font-mono text-slate-500" dir="ltr">
+                            {torchStatus.currentFile || torchStatus.currentLine}
+                          </div>
+                        )}
+
+                        {torchStatus?.error && (
+                          <div className="mt-2 rounded-lg border border-rose-500/20 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                            {torchStatus.error}
+                          </div>
+                        )}
+
+                        {!isTorchInstalling &&
+                          !startingTorchInstall &&
+                          !modelStatus.cudaAvailable &&
+                          !torchStatus?.restartRequired && (
+                            <div className="mt-2.5">
+                              <Button
+                                variant="glass"
+                                icon={<Download className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />}
+                                onClick={() => void handleInstallTorchGpu()}
+                              >
+                                {torchStatus?.status === 'error'
+                                  ? 'تلاش مجدد نصب PyTorch GPU'
+                                  : 'شروع نصب PyTorch GPU (~2.5 GB)'}
+                              </Button>
+                            </div>
+                          )}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   modelStatus?.reachable && (
@@ -1335,7 +1582,7 @@ export function SetupWizardScreen({
                     {!isModelReady && (
                       <Button
                         variant="filled"
-                        disabled={startingDownload || isModelActive}
+                        disabled={startingDownload || isModelActive || isTorchInstalling}
                         icon={
                           startingDownload || isModelActive ? (
                             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -1345,11 +1592,13 @@ export function SetupWizardScreen({
                         }
                         onClick={() => void handleStartDownload()}
                       >
-                        {isModelActive
-                          ? 'در حال دانلود و آماده‌سازی...'
-                          : modelStatus?.status === 'error'
-                            ? 'تلاش مجدد برای دانلود مدل'
-                            : 'دانلود مدل Granite Docling V2'}
+                        {isTorchInstalling
+                          ? 'ابتدا نصب PyTorch GPU تمام شود...'
+                          : isModelActive
+                            ? 'در حال دانلود و آماده‌سازی...'
+                            : modelStatus?.status === 'error'
+                              ? 'تلاش مجدد برای دانلود مدل'
+                              : 'دانلود مدل Granite Docling V2'}
                       </Button>
                     )}
 

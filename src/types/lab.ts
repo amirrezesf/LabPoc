@@ -411,6 +411,41 @@ export type OcrModelDownloadPhase =
   | 'error'
   | 'unreachable';
 
+export type TorchInstallPhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'installing'
+  | 'ready'
+  | 'error'
+  | 'unreachable';
+
+export interface TorchInstallStatus {
+  reachable: boolean;
+  status: TorchInstallPhase;
+  targetVariant: string;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  currentFile: string;
+  filesCompleted: number;
+  filesTotal: number;
+  phaseFa: string;
+  currentLine: string;
+  restartRequired: boolean;
+  gpuHardwareAvailable: boolean;
+  deviceName: string | null;
+  torchInstalled: boolean;
+  torchVersion: string | null;
+  torchVariant: string | null;
+  cudaReady: boolean;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
 export interface OcrModelDownloadStatus {
   reachable: boolean;
   status: OcrModelDownloadPhase;
@@ -430,8 +465,10 @@ export interface OcrModelDownloadStatus {
   loadedInMemory: boolean;
   diskSizeBytes: number;
   cudaAvailable: boolean;
+  gpuHardwareAvailable?: boolean;
   cudaDeviceName: string | null;
   torchVariant?: string | null;
+  torchInstall?: TorchInstallStatus | null;
   packages?: {
     docling: boolean;
     torch: boolean;

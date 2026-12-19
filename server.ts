@@ -38,8 +38,10 @@ import {
 } from './server/logStore.ts';
 import {
   fetchLocalOcrModelStatus,
+  fetchLocalOcrTorchStatus,
   testOcrConnection,
   triggerLocalOcrModelDownload,
+  triggerLocalOcrTorchInstall,
 } from './server/ocrProviders.ts';
 import {
   runAiAnalysisPipeline,
@@ -1531,6 +1533,122 @@ async function startServer() {
           serviceUrl: result.serviceUrl,
           status: result.status,
           repoId: result.repoId,
+        },
+      });
+
+      res.status(result.reachable ? 202 : 502).json(result);
+    }
+  );
+
+  app.get(
+    '/api/setup/ocr-torch/status/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const settings = getLlmSettings();
+      const rawOverride =
+        typeof req.query.localOcrUrl === 'string'
+          ? req.query.localOcrUrl.trim()
+          : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({ error: 'آدرس سرویس OCR محلی معتبر نیست.' });
+        return;
+      }
+      const status = await fetchLocalOcrTorchStatus(
+        settings,
+        rawOverride || undefined
+      );
+      res.json(status);
+    }
+  );
+
+  app.post(
+    '/api/setup/ocr-torch/status/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const settings = getLlmSettings();
+      const body = (req.body || {}) as {
+        localOcrUrl?: string;
+        localOcrKeyEnvVar?: string;
+      };
+      const rawOverride =
+        typeof body.localOcrUrl === 'string' ? body.localOcrUrl.trim() : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({ error: 'آدرس سرویس OCR محلی معتبر نیست.' });
+        return;
+      }
+      const merged: LlmSettings = {
+        ...settings,
+        ...(typeof body.localOcrKeyEnvVar === 'string' &&
+        /^[A-Z][A-Z0-9_]*$/.test(body.localOcrKeyEnvVar.trim().toUpperCase())
+          ? { localOcrKeyEnvVar: body.localOcrKeyEnvVar.trim().toUpperCase() }
+          : {}),
+      };
+      const status = await fetchLocalOcrTorchStatus(
+        merged,
+        rawOverride || undefined
+      );
+      res.json(status);
+    }
+  );
+
+  app.post(
+    '/api/setup/ocr-torch/install/',
+    requireAuth,
+    requireOperator,
+    async (req: AuthenticatedRequest, res) => {
+      const settings = getLlmSettings();
+      const body = (req.body || {}) as {
+        localOcrUrl?: string;
+        localOcrKeyEnvVar?: string;
+        variant?: string;
+      };
+      const rawOverride =
+        typeof body.localOcrUrl === 'string' ? body.localOcrUrl.trim() : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({ error: 'آدرس سرویس OCR محلی معتبر نیست.' });
+        return;
+      }
+      const allowedVariants = new Set([
+        'cuda',
+        'cu118',
+        'cu121',
+        'cu124',
+        'cu126',
+        'cu128',
+        'cpu',
+      ]);
+      const requestedVariant =
+        typeof body.variant === 'string'
+          ? body.variant.trim().toLowerCase()
+          : 'cu124';
+      const variant = allowedVariants.has(requestedVariant)
+        ? requestedVariant
+        : 'cu124';
+      const merged: LlmSettings = {
+        ...settings,
+        ...(typeof body.localOcrKeyEnvVar === 'string' &&
+        /^[A-Z][A-Z0-9_]*$/.test(body.localOcrKeyEnvVar.trim().toUpperCase())
+          ? { localOcrKeyEnvVar: body.localOcrKeyEnvVar.trim().toUpperCase() }
+          : {}),
+      };
+      const result = await triggerLocalOcrTorchInstall(merged, {
+        overrideUrl: rawOverride || undefined,
+        variant,
+      });
+
+      recordSystemLog({
+        level: result.reachable ? 'info' : 'warn',
+        source: 'ocr',
+        username: req.authUser?.username,
+        message: result.reachable
+          ? `درخواست نصب PyTorch (${variant}) روی سرویس OCR ارسال شد.`
+          : 'شروع نصب PyTorch GPU ناموفق بود: سرویس OCR در دسترس نیست.',
+        details: {
+          status: result.status,
+          targetVariant: result.targetVariant,
+          error: result.error,
         },
       });
 

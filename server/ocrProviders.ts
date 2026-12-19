@@ -5,6 +5,8 @@ import type {
   OcrModelDownloadPhase,
   OcrModelDownloadStatus,
   TestOcrResponse,
+  TorchInstallPhase,
+  TorchInstallStatus,
 } from '../src/types/lab.ts';
 import { buildOpenAiEndpoint, isSafeServiceHttpUrl } from './settingsStore.ts';
 
@@ -1263,6 +1265,109 @@ function buildUnreachableModelStatus(
   };
 }
 
+function buildUnreachableTorchStatus(errorMessage: string): TorchInstallStatus {
+  return {
+    reachable: false,
+    status: 'unreachable',
+    targetVariant: 'cu124',
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    speedBps: 0,
+    etaSeconds: null,
+    currentFile: '',
+    filesCompleted: 0,
+    filesTotal: 0,
+    phaseFa: 'سرویس OCR محلی در دسترس نیست',
+    currentLine: '',
+    restartRequired: false,
+    gpuHardwareAvailable: false,
+    deviceName: null,
+    torchInstalled: false,
+    torchVersion: null,
+    torchVariant: null,
+    cudaReady: false,
+    error: errorMessage,
+    startedAt: null,
+    finishedAt: null,
+  };
+}
+
+function normalizeTorchInstallPayload(
+  raw: Record<string, unknown>
+): TorchInstallStatus {
+  const allowed = new Set<TorchInstallPhase>([
+    'idle',
+    'checking',
+    'downloading',
+    'installing',
+    'ready',
+    'error',
+    'unreachable',
+  ]);
+  const rawStatus = typeof raw.status === 'string' ? raw.status : 'idle';
+  return {
+    reachable: true,
+    status: allowed.has(rawStatus as TorchInstallPhase)
+      ? (rawStatus as TorchInstallPhase)
+      : 'idle',
+    targetVariant:
+      typeof raw.target_variant === 'string' && raw.target_variant.trim()
+        ? raw.target_variant.trim()
+        : 'cu124',
+    progress:
+      typeof raw.progress === 'number' && Number.isFinite(raw.progress)
+        ? Math.max(0, Math.min(100, Math.round(raw.progress)))
+        : 0,
+    downloadedBytes:
+      typeof raw.downloaded_bytes === 'number' && Number.isFinite(raw.downloaded_bytes)
+        ? Math.max(0, Math.round(raw.downloaded_bytes))
+        : 0,
+    totalBytes:
+      typeof raw.total_bytes === 'number' && Number.isFinite(raw.total_bytes)
+        ? Math.max(0, Math.round(raw.total_bytes))
+        : 0,
+    speedBps:
+      typeof raw.speed_bps === 'number' && Number.isFinite(raw.speed_bps)
+        ? Math.max(0, Math.round(raw.speed_bps))
+        : 0,
+    etaSeconds:
+      typeof raw.eta_seconds === 'number' && Number.isFinite(raw.eta_seconds)
+        ? Math.max(0, Math.round(raw.eta_seconds))
+        : null,
+    currentFile:
+      typeof raw.current_file === 'string' ? raw.current_file : '',
+    filesCompleted:
+      typeof raw.files_completed === 'number' && Number.isFinite(raw.files_completed)
+        ? Math.max(0, Math.round(raw.files_completed))
+        : 0,
+    filesTotal:
+      typeof raw.files_total === 'number' && Number.isFinite(raw.files_total)
+        ? Math.max(0, Math.round(raw.files_total))
+        : 0,
+    phaseFa:
+      typeof raw.phase_fa === 'string' && raw.phase_fa.trim()
+        ? raw.phase_fa
+        : 'آماده نصب نسخه GPU PyTorch',
+    currentLine:
+      typeof raw.current_line === 'string' ? raw.current_line : '',
+    restartRequired: Boolean(raw.restart_required),
+    gpuHardwareAvailable: Boolean(raw.gpu_hardware_available),
+    deviceName: typeof raw.device_name === 'string' ? raw.device_name : null,
+    torchInstalled: Boolean(raw.torch_installed),
+    torchVersion:
+      typeof raw.torch_version === 'string' ? raw.torch_version : null,
+    torchVariant:
+      typeof raw.torch_variant === 'string' && raw.torch_variant.trim()
+        ? raw.torch_variant.trim()
+        : null,
+    cudaReady: Boolean(raw.cuda_ready),
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error : null,
+    startedAt: typeof raw.started_at === 'string' ? raw.started_at : null,
+    finishedAt: typeof raw.finished_at === 'string' ? raw.finished_at : null,
+  };
+}
+
 function normalizeModelStatusPayload(
   raw: Record<string, unknown>,
   serviceUrl: string
@@ -1284,7 +1389,12 @@ function normalizeModelStatusPayload(
     : 'idle';
   const cuda =
     raw.cuda && typeof raw.cuda === 'object'
-      ? (raw.cuda as { torch?: unknown; device_name?: unknown; torch_variant?: unknown })
+      ? (raw.cuda as {
+          torch?: unknown;
+          hardware_available?: unknown;
+          device_name?: unknown;
+          torch_variant?: unknown;
+        })
       : null;
   const pkgs =
     raw.packages && typeof raw.packages === 'object'
@@ -1347,11 +1457,16 @@ function normalizeModelStatusPayload(
         ? Math.max(0, Math.round(raw.disk_size_bytes))
         : 0,
     cudaAvailable: Boolean(cuda?.torch),
+    gpuHardwareAvailable: Boolean(cuda?.hardware_available || cuda?.torch),
     cudaDeviceName:
       typeof cuda?.device_name === 'string' ? cuda.device_name : null,
     torchVariant:
       typeof cuda?.torch_variant === 'string' && cuda.torch_variant.trim()
         ? cuda.torch_variant.trim()
+        : null,
+    torchInstall:
+      raw.torch_install && typeof raw.torch_install === 'object'
+        ? normalizeTorchInstallPayload(raw.torch_install as Record<string, unknown>)
         : null,
     packages: pkgs
       ? {
@@ -1408,7 +1523,12 @@ export async function fetchLocalOcrModelStatus(
       });
       if (healthRes.ok) {
         const healthData = (await healthRes.json().catch(() => ({}))) as {
-          cuda?: { torch?: boolean; device_name?: string | null; torch_variant?: string | null };
+          cuda?: {
+            torch?: boolean;
+            hardware_available?: boolean;
+            device_name?: string | null;
+            torch_variant?: string | null;
+          };
           model?: { status?: string; progress?: number; repo_id?: string; cached_on_disk?: boolean; loaded_in_memory?: boolean; disk_size_bytes?: number };
         };
         return {
@@ -1421,6 +1541,9 @@ export async function fetchLocalOcrModelStatus(
           loadedInMemory: Boolean(healthData.model?.loaded_in_memory),
           diskSizeBytes: healthData.model?.disk_size_bytes ?? 0,
           cudaAvailable: Boolean(healthData.cuda?.torch),
+          gpuHardwareAvailable: Boolean(
+            healthData.cuda?.hardware_available || healthData.cuda?.torch
+          ),
           cudaDeviceName: healthData.cuda?.device_name ?? null,
           torchVariant: healthData.cuda?.torch_variant ?? null,
           phaseFa:
@@ -1502,4 +1625,94 @@ export async function triggerLocalOcrModelDownload(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchLocalOcrTorchStatus(
+  settings: LlmSettings,
+  overrideUrl?: string
+): Promise<TorchInstallStatus> {
+  const rawUrl = (overrideUrl || settings.localOcrUrl || '').trim();
+  if (!isSafeServiceHttpUrl(rawUrl)) {
+    return buildUnreachableTorchStatus(
+      'آدرس سرویس OCR محلی معتبر نیست. لطفاً نشانی HTTP/HTTPS مجاز وارد کنید.'
+    );
+  }
+  const baseUrl = deriveOcrServiceBaseUrl(rawUrl);
+  const statusUrl = `${baseUrl}/model/torch/status`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(statusUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: buildLocalOcrHeaders(settings),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return buildUnreachableTorchStatus(
+        `سرویس OCR کد خطای ${res.status} برگرداند${errBody ? `: ${errBody.slice(0, 140)}` : '.'}`
+      );
+    }
+    const data = (await res.json()) as Record<string, unknown>;
+    return normalizeTorchInstallPayload(data);
+  } catch (err) {
+    const formatted = formatOcrNetworkError(
+      err,
+      'Granite Docling V2 (OCR محلی)',
+      statusUrl
+    );
+    return buildUnreachableTorchStatus(formatted.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function triggerLocalOcrTorchInstall(
+  settings: LlmSettings,
+  options?: { overrideUrl?: string; variant?: string }
+): Promise<TorchInstallStatus> {
+  const rawUrl = (overrideUrlOrDefault(options?.overrideUrl, settings.localOcrUrl)).trim();
+  if (!isSafeServiceHttpUrl(rawUrl)) {
+    return buildUnreachableTorchStatus(
+      'آدرس سرویس OCR محلی معتبر نیست. لطفاً نشانی HTTP/HTTPS مجاز وارد کنید.'
+    );
+  }
+  const baseUrl = deriveOcrServiceBaseUrl(rawUrl);
+  const installUrl = `${baseUrl}/model/torch/install`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(installUrl, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        ...buildLocalOcrHeaders(settings),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        variant: options?.variant || 'cu124',
+      }),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return buildUnreachableTorchStatus(
+        `شروع نصب PyTorch GPU با کد خطای ${res.status} ناموفق بود${errBody ? `: ${errBody.slice(0, 180)}` : '.'}`
+      );
+    }
+    const data = (await res.json()) as Record<string, unknown>;
+    return normalizeTorchInstallPayload(data);
+  } catch (err) {
+    const formatted = formatOcrNetworkError(
+      err,
+      'Granite Docling V2 (OCR محلی)',
+      installUrl
+    );
+    return buildUnreachableTorchStatus(formatted.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function overrideUrlOrDefault(overrideUrl?: string, fallback?: string): string {
+  return (overrideUrl || fallback || '').trim();
 }

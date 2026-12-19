@@ -850,8 +850,14 @@ def _normalize_model_status_payload(raw: dict, service_url: str) -> dict:
         "loadedInMemory": bool(raw.get("loaded_in_memory")),
         "diskSizeBytes": _safe_int("disk_size_bytes"),
         "cudaAvailable": bool(cuda.get("torch")),
+        "gpuHardwareAvailable": bool(cuda.get("hardware_available") or cuda.get("torch")),
         "cudaDeviceName": str(cuda["device_name"]) if cuda.get("device_name") else None,
         "torchVariant": str(cuda["torch_variant"]) if cuda.get("torch_variant") else None,
+        "torchInstall": (
+            _normalize_torch_install_payload(raw.get("torch_install"))
+            if isinstance(raw.get("torch_install"), dict)
+            else None
+        ),
         "packages": (
             {
                 "docling": bool(pkgs.get("docling")),
@@ -1161,6 +1167,228 @@ def setup_ocr_model_download(request):
             else "درخواست دانلود مدل ناموفق بود: سرویس OCR در دسترس نیست."
         ),
         details={"serviceUrl": payload.get("serviceUrl"), "status": payload.get("status")},
+    )
+    return Response(
+        payload,
+        status=status.HTTP_202_ACCEPTED if ok else status.HTTP_502_BAD_GATEWAY,
+    )
+
+
+def _normalize_torch_install_payload(raw: dict) -> dict:
+    allowed = {"idle", "checking", "downloading", "installing", "ready", "error", "unreachable"}
+    st = str(raw.get("status") or "idle")
+    if st not in allowed:
+        st = "idle"
+    try:
+        progress_val = max(0, min(100, int(round(float(raw.get("progress") or 0)))))
+    except Exception:
+        progress_val = 0
+    def _safe_int(key: str) -> int:
+        try:
+            return max(0, int(round(float(raw.get(key) or 0))))
+        except Exception:
+            return 0
+    eta_raw = raw.get("eta_seconds")
+    eta_val = None
+    if isinstance(eta_raw, (int, float)):
+        eta_val = max(0, int(round(eta_raw)))
+    return {
+        "reachable": True,
+        "status": st,
+        "targetVariant": str(raw.get("target_variant") or "cu124"),
+        "progress": progress_val,
+        "downloadedBytes": _safe_int("downloaded_bytes"),
+        "totalBytes": _safe_int("total_bytes"),
+        "speedBps": _safe_int("speed_bps"),
+        "etaSeconds": eta_val,
+        "currentFile": str(raw.get("current_file") or ""),
+        "filesCompleted": _safe_int("files_completed"),
+        "filesTotal": _safe_int("files_total"),
+        "phaseFa": str(raw.get("phase_fa") or "آماده نصب نسخه GPU PyTorch"),
+        "currentLine": str(raw.get("current_line") or ""),
+        "restartRequired": bool(raw.get("restart_required")),
+        "gpuHardwareAvailable": bool(raw.get("gpu_hardware_available")),
+        "deviceName": str(raw["device_name"]) if raw.get("device_name") else None,
+        "torchInstalled": bool(raw.get("torch_installed")),
+        "torchVersion": str(raw["torch_version"]) if raw.get("torch_version") else None,
+        "torchVariant": str(raw["torch_variant"]) if raw.get("torch_variant") else None,
+        "cudaReady": bool(raw.get("cuda_ready")),
+        "error": str(raw["error"]).strip() if raw.get("error") else None,
+        "startedAt": raw.get("started_at"),
+        "finishedAt": raw.get("finished_at"),
+    }
+
+
+def _fetch_local_ocr_torch_endpoint(
+    cfg: LlmPromptConfig,
+    path_suffix: str,
+    method: str = "GET",
+    override_url: str = "",
+    key_env_override: str = "",
+    body_dict: dict | None = None,
+) -> tuple[bool, dict]:
+    raw_url = (override_url or cfg.local_ocr_url or "").strip()
+    if not _is_safe_service_http_url(raw_url):
+        return False, {
+            "reachable": False,
+            "status": "unreachable",
+            "targetVariant": "cu124",
+            "progress": 0,
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "speedBps": 0,
+            "etaSeconds": None,
+            "currentFile": "",
+            "filesCompleted": 0,
+            "filesTotal": 0,
+            "phaseFa": "سرویس OCR محلی در دسترس نیست",
+            "currentLine": "",
+            "restartRequired": False,
+            "gpuHardwareAvailable": False,
+            "deviceName": None,
+            "torchInstalled": False,
+            "torchVersion": None,
+            "torchVariant": None,
+            "cudaReady": False,
+            "error": "آدرس سرویس OCR محلی معتبر نیست.",
+            "startedAt": None,
+            "finishedAt": None,
+        }
+    base_url = _derive_ocr_service_base_url(raw_url)
+    target_url = f"{base_url}{path_suffix}"
+    key_env = (
+        key_env_override.strip().upper()
+        if key_env_override and ENV_VAR_RE.match(key_env_override.strip().upper())
+        else (cfg.local_ocr_key_env_var or "LOCAL_OCR_API_KEY")
+    )
+    headers = {}
+    token = os.getenv(key_env, "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data_bytes = None
+    if body_dict is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body_dict).encode("utf-8")
+
+    req = urllib.request.Request(target_url, data=data_bytes, headers=headers, method=method)
+    try:
+        with open_url(req, timeout=12) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw_text) if raw_text.strip() else {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        return True, _normalize_torch_install_payload(parsed)
+    except urllib.error.HTTPError as err:
+        err_body = ""
+        try:
+            err_body = err.read().decode("utf-8", errors="replace")[:160]
+        except Exception:
+            pass
+        return False, {
+            "reachable": False,
+            "status": "unreachable",
+            "targetVariant": "cu124",
+            "progress": 0,
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "speedBps": 0,
+            "etaSeconds": None,
+            "currentFile": "",
+            "filesCompleted": 0,
+            "filesTotal": 0,
+            "phaseFa": "سرویس OCR محلی در دسترس نیست",
+            "currentLine": "",
+            "restartRequired": False,
+            "gpuHardwareAvailable": False,
+            "deviceName": None,
+            "torchInstalled": False,
+            "torchVersion": None,
+            "torchVariant": None,
+            "cudaReady": False,
+            "error": f"سرویس OCR کد خطای {err.code} برگرداند{f': {err_body}' if err_body else '.'}",
+            "startedAt": None,
+            "finishedAt": None,
+        }
+    except Exception as exc:
+        return False, {
+            "reachable": False,
+            "status": "unreachable",
+            "targetVariant": "cu124",
+            "progress": 0,
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "speedBps": 0,
+            "etaSeconds": None,
+            "currentFile": "",
+            "filesCompleted": 0,
+            "filesTotal": 0,
+            "phaseFa": "سرویس OCR محلی در دسترس نیست",
+            "currentLine": "",
+            "restartRequired": False,
+            "gpuHardwareAvailable": False,
+            "deviceName": None,
+            "torchInstalled": False,
+            "torchVersion": None,
+            "torchVariant": None,
+            "cudaReady": False,
+            "error": f"امکان برقراری ارتباط با سرویس OCR در {target_url} وجود نداشت ({exc}).",
+            "startedAt": None,
+            "finishedAt": None,
+        }
+
+
+@api_view(["GET", "POST"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def setup_ocr_torch_status(request):
+    cfg = _get_or_create_settings_config()
+    override_url = ""
+    key_env = ""
+    if request.method == "POST" and isinstance(request.data, dict):
+        override_url = str(request.data.get("localOcrUrl") or "").strip()
+        key_env = str(request.data.get("localOcrKeyEnvVar") or "").strip()
+    else:
+        override_url = str(request.query_params.get("localOcrUrl") or "").strip()
+        key_env = str(request.query_params.get("localOcrKeyEnvVar") or "").strip()
+    if override_url and not _is_safe_service_http_url(override_url):
+        return Response({"error": "آدرس سرویس OCR محلی معتبر نیست."}, status=status.HTTP_400_BAD_REQUEST)
+    _, payload = _fetch_local_ocr_torch_endpoint(
+        cfg, "/model/torch/status", method="GET", override_url=override_url, key_env_override=key_env
+    )
+    return Response(payload)
+
+
+@api_view(["POST"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def setup_ocr_torch_install(request):
+    cfg = _get_or_create_settings_config()
+    body = request.data if isinstance(request.data, dict) else {}
+    override_url = str(body.get("localOcrUrl") or "").strip()
+    key_env = str(body.get("localOcrKeyEnvVar") or "").strip()
+    if override_url and not _is_safe_service_http_url(override_url):
+        return Response({"error": "آدرس سرویس OCR محلی معتبر نیست."}, status=status.HTTP_400_BAD_REQUEST)
+    allowed_variants = {"cuda", "cu118", "cu121", "cu124", "cu126", "cu128", "cpu"}
+    requested = str(body.get("variant") or "cu124").strip().lower()
+    variant = requested if requested in allowed_variants else "cu124"
+    ok, payload = _fetch_local_ocr_torch_endpoint(
+        cfg,
+        "/model/torch/install",
+        method="POST",
+        override_url=override_url,
+        key_env_override=key_env,
+        body_dict={"variant": variant},
+    )
+    record_system_log(
+        level="info" if ok else "warn",
+        source="ocr",
+        username=getattr(request.user, "username", None),
+        message=(
+            f"درخواست نصب PyTorch ({variant}) روی سرویس OCR ارسال شد."
+            if ok
+            else "شروع نصب PyTorch GPU ناموفق بود: سرویس OCR در دسترس نیست."
+        ),
+        details={"status": payload.get("status"), "targetVariant": variant},
     )
     return Response(
         payload,
