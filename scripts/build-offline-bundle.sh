@@ -26,6 +26,7 @@ REPO_ID="${GRANITE_DOCLING_REPO_ID:-ibm-granite/granite-docling-258M}"
 SKIP_MODEL=0
 HF_CACHE_DIR=""
 TARGET_PLATFORM=""
+LICENSE_DIR="$ROOT_DIR/license"
 TEMP_ENV_CREATED=0
 
 while [[ $# -gt 0 ]]; do
@@ -46,6 +47,10 @@ while [[ $# -gt 0 ]]; do
       TARGET_PLATFORM="$2"
       shift 2
       ;;
+    --license-dir)
+      LICENSE_DIR="$2"
+      shift 2
+      ;;
     -h|--help)
       grep '^#' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -60,6 +65,12 @@ done
 command -v docker >/dev/null 2>&1 || { echo "Error: docker is not installed." >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "Error: tar is not installed." >&2; exit 1; }
 command -v gzip >/dev/null 2>&1 || { echo "Error: gzip is not installed." >&2; exit 1; }
+
+if [[ ! -f "$LICENSE_DIR/license.json" || ! -f "$LICENSE_DIR/license.sig" ]]; then
+  echo "Error: Missing license files in $LICENSE_DIR (expected license.json and license.sig)." >&2
+  echo "Generate them on your machine with tools/generate_license.py --issue and copy them into license/." >&2
+  exit 1
+fi
 
 if [[ -n "$TARGET_PLATFORM" ]]; then
   export DOCKER_DEFAULT_PLATFORM="$TARGET_PLATFORM"
@@ -180,7 +191,7 @@ else:
   echo "    Saved: $(du -h "$BUNDLE_DIR/models/hf_cache.tar.gz" | awk '{print $1}')"
 fi
 
-echo "==> Step 5/5: Copying compose files, env template, installers, and README..."
+echo "==> Step 5/5: Copying compose files, license, env template, installers, and README..."
 cp "$BACKEND_DIR/docker-compose.yml" "$BUNDLE_DIR/docker-compose.yml"
 cp "$BACKEND_DIR/docker-compose.offline.yml" "$BUNDLE_DIR/docker-compose.offline.yml"
 cp "$BACKEND_DIR/nginx/nginx.conf" "$BUNDLE_DIR/nginx/nginx.conf"
@@ -189,6 +200,13 @@ cp "$ROOT_DIR/scripts/install-offline.sh" "$BUNDLE_DIR/install-offline.sh"
 cp "$ROOT_DIR/scripts/install-offline.ps1" "$BUNDLE_DIR/install-offline.ps1"
 cp "$ROOT_DIR/DEPLOYMENT_OFFLINE.md" "$BUNDLE_DIR/DEPLOYMENT_OFFLINE.md"
 chmod +x "$BUNDLE_DIR/install-offline.sh"
+
+# SECURITY: Copy ONLY the signed public license artifacts (license.json + license.sig).
+# NEVER include tools/generate_license.py or any Ed25519 private key file (*.pem) in
+# the offline bundle — doing so would let anyone mint arbitrary valid licenses.
+mkdir -p "$BUNDLE_DIR/license"
+cp "$LICENSE_DIR/license.json" "$BUNDLE_DIR/license/license.json"
+cp "$LICENSE_DIR/license.sig" "$BUNDLE_DIR/license/license.sig"
 
 # Create single archive (use store mode -0 because .tar.gz payloads inside are already compressed)
 if command -v zip >/dev/null 2>&1; then

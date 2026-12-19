@@ -37,3 +37,8 @@ logs/
 # OS
 .DS_Store
 Thumbs.db
+
+# Offline licensing private keys & outputs
+license-keys/
+license-out/
+*.pem

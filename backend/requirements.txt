@@ -13,3 +13,4 @@ pytesseract>=0.3.13
 openai>=1.55
 python-dotenv>=1.0
 django-cors-headers>=4.6
+cryptography>=43.0

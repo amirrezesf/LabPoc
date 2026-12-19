@@ -194,3 +194,72 @@ docker compose -p labpoc exec -T postgres pg_dump -U labpoc labpoc > labpoc-back
 | `Connection refused` to Postgres/Redis/MinIO | Make sure `.env` uses `postgres`, `redis`, and `minio` — **not** `localhost` or `127.0.0.1`. |
 | Fonts look slightly different offline | `index.html` links Google Fonts (`Vazirmatn` & `JetBrains Mono`); with no internet, browsers fall back to system fonts immediately without breaking functionality. To ship exact offline fonts later, place `.woff2` files under `public/fonts/` and reference them with `@font-face` in `src/index.css`. |
 | Checking OCR service health | Run `curl http://localhost:8866/health` or `curl http://localhost:8866/model/status`. |
+
+---
+
+## Licensing
+
+The offline bundle includes an **offline-friendly Ed25519 license gate** inside the Django backend (`backend/licensing/`). Its goal is to prevent indefinite free use of a bundle handed to a third party for a demo or clinic evaluation — **without** requiring a live licensing server and **without** knowing in advance which machine it will run on.
+
+### How It Works (Combined-Cap Expiry Model)
+Each shipped bundle contains a read-only `license/` folder with two files: `license.json` (metadata) and `license.sig` (Ed25519 signature over `license.json`). On every non-exempt request (exempt paths: `/health`, `/static`, `/license-status`), the middleware checks the cached license status (5-minute in-process cache). If invalid, API/JSON requests receive **HTTP 402** (`{"error": "license_invalid", "detail": "..."}`) and browser requests receive a locked HTML page instructing the user to contact Amir.
+
+Two expiry caps are enforced simultaneously — **whichever is reached first wins**:
+1. **`hard_cap_expires`**: An absolute UTC expiry date fixed when the license is issued (e.g., `"2027-06-01"`). Even if the bundle sits in a drawer for months, it cannot run past this date.
+2. **`trial_days`**: Number of days counted from the **first time the app successfully verifies the signature and runs** — stored as a single row in PostgreSQL (`licensing_firstrun.first_run_at`), **not** as a loose text file on disk. A delayed install does not waste trial days, and deleting files inside the container won't casually reset the clock.
+
+Effective expiry = `min(hard_cap_expires, first_run_at + trial_days)` once `first_run_at` exists; before the first run, only `hard_cap_expires` applies.
+
+### One-Time Setup (Developer Machine Only)
+1. **Install `cryptography` locally** (already included in `backend/requirements.txt` for Docker):
+   ```bash
+   pip install cryptography
+   ```
+2. **Generate an Ed25519 keypair** (keep the private key secret — NEVER commit it or put it in a bundle):
+   ```bash
+   python3 tools/generate_license.py --keygen
+   ```
+   - Saves the private key to `./license-keys/ed25519_private.pem` (`chmod 600`).
+   - Prints the public key PEM.
+3. **Paste the public key PEM** into `PUBLIC_KEY_PEM` inside `backend/licensing/license_check.py`.
+4. *(Optional — for remote extend/revoke)* **Host a public `licenses.json` file** in a public GitHub repository or Gist (raw URL such as `https://raw.githubusercontent.com/<user>/<repo>/main/licenses.json`), initialized as `{}`.
+5. *(Optional)* Set `DEFAULT_REMOTE_URL` in `backend/licensing/license_check.py`, or pass `LABPOC_LICENSE_REMOTE_URL` via `.env` / environment variable when deploying.
+
+### Issuing a License for a Demo or Clinic
+Run `tools/generate_license.py` on **your own machine** (never ship this script inside the bundle):
+
+```bash
+python3 tools/generate_license.py --issue \
+  --licensee "Mehr Clinic" \
+  --hard-cap-days 60 \
+  --trial-days 14 \
+  --scope demo
+```
+
+This does two things:
+1. Writes signed `license.json` and `license.sig` to `./license-out/`. Copy both files into `./license/` before running `./scripts/build-offline-bundle.sh` (which verifies they exist, copies **only** those two files into the bundle, and never copies `tools/generate_license.py` or any `.pem` private key).
+2. Prints a ready-to-paste JSON snippet keyed by the generated random `install_id`:
+   ```json
+   {
+     "lp-a1b2c3d4e5f6a1b2c3d4e5f6": {
+       "expires": "2027-02-17",
+       "revoked": false
+     }
+   }
+   ```
+   Add that entry into your GitHub-hosted `licenses.json` if you use remote overrides.
+
+Check license status on a running install at any time via `GET http://localhost/license-status`.
+
+### Extending or Revoking a License Remotely (No Reinstall)
+If `LABPOC_LICENSE_REMOTE_URL` (or `DEFAULT_REMOTE_URL`) is configured, the backend fetches `licenses.json` with a 4-second timeout and caches the result for **6 hours**. On any failure (no internet, timeout, 404, malformed JSON), it silently falls back to the local signed expiry check.
+
+To **extend** or **revoke** a specific install later:
+- Open your GitHub-hosted `licenses.json` and find that customer's `install_id`.
+- To extend: update `"expires"` to a later date (e.g. `"2027-09-01"`).
+- To revoke immediately: set `"revoked": true`.
+- Commit the change. Within ~6 hours (once the target machine has any internet access), the override takes effect automatically with no bundle rebuild or reinstall.
+
+### Limitations
+This license gate is designed to **deter casual reuse, forgetting to end a demo, and accidental redistribution** — it is **not** DRM against a determined engineer. Anyone with root/Docker access who is willing to inspect the container image can modify or remove the middleware or drop the `licensing_firstrun` table row. Always pair demo/evaluation bundles with a short written agreement covering evaluation term, permitted use, and non-redistribution for the legal cases that code alone cannot enforce.
+

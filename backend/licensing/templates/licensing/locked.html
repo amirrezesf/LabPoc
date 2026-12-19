@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LabPoc — License Required</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f1f5f9;
+        color: #0f172a;
+      }
+      .card {
+        width: 100%;
+        max-width: 480px;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+        border-radius: 16px;
+        padding: 32px;
+        box-shadow: 0 12px 30px -12px rgba(15, 23, 42, 0.14);
+      }
+      .badge {
+        display: inline-block;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: #fef2f2;
+        color: #b91c1c;
+        border: 1px solid #fecaca;
+        margin-bottom: 14px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 20px;
+        line-height: 1.3;
+      }
+      .reason {
+        margin: 0 0 16px;
+        font-size: 14px;
+        line-height: 1.6;
+        color: #475569;
+      }
+      .meta {
+        margin: 0 0 20px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        font-size: 13px;
+        color: #334155;
+      }
+      .meta div + div { margin-top: 4px; }
+      .cta {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: #0f766e;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card" role="alert">
+      <div class="badge">HTTP 402 · License Inactive</div>
+      <h1>LabPoc license is not active</h1>
+      <p class="reason">{{ reason }}</p>
+      {% if licensee or expires %}
+      <div class="meta">
+        {% if licensee %}<div><strong>Licensee:</strong> {{ licensee }}</div>{% endif %}
+        {% if expires %}<div><strong>Expiry date:</strong> {{ expires }}</div>{% endif %}
+      </div>
+      {% endif %}
+      <p class="cta">Contact Amir to activate or renew.</p>
+    </main>
+  </body>
+</html>

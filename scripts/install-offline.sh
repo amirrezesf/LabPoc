@@ -40,6 +40,13 @@ docker compose version >/dev/null 2>&1 || { echo "Error: 'docker compose' v2 plu
 
 IMAGES_ARCHIVE="$SCRIPT_DIR/images/labpoc-images.tar.gz"
 MODEL_ARCHIVE="$SCRIPT_DIR/models/hf_cache.tar.gz"
+LICENSE_JSON="$SCRIPT_DIR/license/license.json"
+LICENSE_SIG="$SCRIPT_DIR/license/license.sig"
+
+if [[ ! -f "$LICENSE_JSON" || ! -f "$LICENSE_SIG" ]]; then
+  echo "No license found — contact Amir" >&2
+  exit 1
+fi
 
 if [[ ! -f "$IMAGES_ARCHIVE" ]]; then
   echo "Error: Missing images archive at $IMAGES_ARCHIVE" >&2

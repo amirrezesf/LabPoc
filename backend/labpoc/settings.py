@@ -24,11 +24,13 @@ INSTALLED_APPS = [
     "rest_framework",
     "channels",
     "analysis",
+    "licensing",
 ]
 
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "licensing.middleware.LicenseGateMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     # "django.middleware.csrf.CsrfViewMiddleware",

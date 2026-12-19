@@ -4,12 +4,15 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from django.conf import settings
 from analysis import views
+from licensing import views as licensing_views
 
 router = DefaultRouter()
 router.register(r"jobs", views.AnalysisJobViewSet, basename="analysis-job")
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("license-status", licensing_views.license_status, name="license-status"),
+    path("license-status/", licensing_views.license_status, name="license-status-slash"),
     path("api/auth/status/", views.auth_status, name="auth-status"),
     path("api/auth/bootstrap-operator/", views.auth_bootstrap_operator, name="auth-bootstrap-operator"),
     path("api/auth/register/", views.auth_register, name="auth-register"),

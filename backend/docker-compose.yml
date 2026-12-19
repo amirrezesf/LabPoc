@@ -66,11 +66,15 @@ services:
              gunicorn labpoc.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120"
     env_file:
       - .env
+    environment:
+      LABPOC_LICENSE_DIR: /app/license
+      LABPOC_LICENSE_REMOTE_URL: ${LABPOC_LICENSE_REMOTE_URL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - static_volume:/app/staticfiles
       - logs_data:/app/logs
+      - ./license:/app/license:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,10 +88,14 @@ services:
     command: daphne -b 0.0.0.0 -p 8001 labpoc.asgi:application
     env_file:
       - .env
+    environment:
+      LABPOC_LICENSE_DIR: /app/license
+      LABPOC_LICENSE_REMOTE_URL: ${LABPOC_LICENSE_REMOTE_URL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - logs_data:/app/logs
+      - ./license:/app/license:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -101,10 +109,14 @@ services:
     command: celery -A labpoc worker -l info --concurrency=4
     env_file:
       - .env
+    environment:
+      LABPOC_LICENSE_DIR: /app/license
+      LABPOC_LICENSE_REMOTE_URL: ${LABPOC_LICENSE_REMOTE_URL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - logs_data:/app/logs
+      - ./license:/app/license:ro
     depends_on:
       postgres:
         condition: service_healthy
