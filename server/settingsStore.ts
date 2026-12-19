@@ -556,6 +556,28 @@ function isValidHttpUrl(value: string): boolean {
   return /^https?:\/\/[a-zA-Z0-9._-]+(:\d+)?(\/.*)?$/.test(value);
 }
 
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+  '100.100.100.200',
+]);
+
+export function isSafeServiceHttpUrl(value: string): boolean {
+  if (!value || !isValidHttpUrl(value)) return false;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || BLOCKED_METADATA_HOSTS.has(host)) return false;
+    if (host.startsWith('169.254.')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function buildDefaultSettings(): LlmSettings {
   const envBaseUrl = (process.env.LLM_BASE_URL || '').trim();
   const envModel = (process.env.LLM_MODEL || '').trim();
@@ -564,7 +586,7 @@ function buildDefaultSettings(): LlmSettings {
     envBaseUrl || !hasOpenAiKey ? 'openai_compatible' : 'openai';
 
   return {
-    ocrEngine: 'vision_llm',
+    ocrEngine: 'paddle_easy_ocr',
     azureDocEndpoint: (process.env.AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT || '').trim(),
     azureDocModelId: 'prebuilt-layout',
     azureDocApiVersion: '2024-11-30',
@@ -600,6 +622,8 @@ function buildDefaultSettings(): LlmSettings {
     generalPrompt: DEFAULT_GENERAL_PROMPT,
     trisomyPrompt: DEFAULT_TRISOMY_PROMPT,
     trisomyHighRiskCutoff: 100,
+    setupCompleted: false,
+    setupCompletedAt: null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -792,6 +816,14 @@ export function getLlmSettings(): LlmSettings {
         Number.isFinite(parsed.trisomyHighRiskCutoff)
           ? Math.max(10, Math.min(5000, Math.round(parsed.trisomyHighRiskCutoff)))
           : defaults.trisomyHighRiskCutoff,
+      setupCompleted:
+        typeof parsed.setupCompleted === 'boolean'
+          ? parsed.setupCompleted
+          : false,
+      setupCompletedAt:
+        typeof parsed.setupCompletedAt === 'string' && parsed.setupCompletedAt.trim()
+          ? parsed.setupCompletedAt.trim()
+          : null,
     };
 
     const migratedLegacyFields =
@@ -799,7 +831,8 @@ export function getLlmSettings(): LlmSettings {
       parsed.localOcrUrl !== cachedSettings.localOcrUrl ||
       parsed.llmBaseUrl !== cachedSettings.llmBaseUrl ||
       parsed.trisomyPrompt !== cachedSettings.trisomyPrompt ||
-      typeof parsed.trisomyHighRiskCutoff !== 'number';
+      typeof parsed.trisomyHighRiskCutoff !== 'number' ||
+      typeof parsed.setupCompleted !== 'boolean';
     if (migratedLegacyFields) {
       persistSettings(cachedSettings);
     }
@@ -853,7 +886,7 @@ export function updateLlmSettings(patch: Partial<LlmSettings>): LlmSettings {
       ? patch.localOcrUrl.trim()
       : current.localOcrUrl;
 
-  if (!localOcrUrl || !isValidHttpUrl(localOcrUrl)) {
+  if (!localOcrUrl || !isSafeServiceHttpUrl(localOcrUrl)) {
     throw new Error(
       'آدرس سرویس Granite Docling V2 (OCR محلی) باید معتبر باشد و با http:// یا https:// شروع شود.'
     );
@@ -997,12 +1030,30 @@ export function updateLlmSettings(patch: Partial<LlmSettings>): LlmSettings {
       !Number.isNaN(patch.trisomyHighRiskCutoff)
         ? Math.max(10, Math.min(5000, Math.round(patch.trisomyHighRiskCutoff)))
         : current.trisomyHighRiskCutoff,
+    setupCompleted:
+      typeof patch.setupCompleted === 'boolean'
+        ? patch.setupCompleted
+        : Boolean(current.setupCompleted),
+    setupCompletedAt:
+      patch.setupCompleted === false
+        ? null
+        : typeof patch.setupCompletedAt === 'string' && patch.setupCompletedAt.trim()
+          ? patch.setupCompletedAt.trim()
+          : current.setupCompletedAt ?? null,
     updatedAt: new Date().toISOString(),
   };
 
   cachedSettings = next;
   persistSettings(next);
   return next;
+}
+
+export function completeServerSetup(patch: Partial<LlmSettings>): LlmSettings {
+  return updateLlmSettings({
+    ...patch,
+    setupCompleted: true,
+    setupCompletedAt: new Date().toISOString(),
+  });
 }
 
 export function resetGeneralPrompt(): LlmSettings {

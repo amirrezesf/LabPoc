@@ -642,7 +642,7 @@ class LlmPromptConfig(models.Model):
     ocr_engine = models.CharField(
         max_length=32,
         choices=OcrEngine.choices,
-        default=OcrEngine.VISION_LLM,
+        default=OcrEngine.PADDLE_EASY_OCR,
     )
     azure_doc_endpoint = models.URLField(blank=True, default="")
     azure_doc_model_id = models.CharField(max_length=64, default="prebuilt-layout")
@@ -686,6 +686,8 @@ class LlmPromptConfig(models.Model):
     general_prompt = models.TextField(default=DEFAULT_GENERAL_LAB_PROMPT)
     trisomy_prompt = models.TextField(default=DEFAULT_TRISOMY_PROMPT)
     trisomy_high_risk_cutoff = models.PositiveSmallIntegerField(default=100)
+    setup_completed = models.BooleanField(default=False)
+    setup_completed_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

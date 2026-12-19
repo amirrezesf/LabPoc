@@ -363,6 +363,8 @@ export interface LlmSettings {
   generalPrompt: string;
   trisomyPrompt: string;
   trisomyHighRiskCutoff: number;
+  setupCompleted?: boolean;
+  setupCompletedAt?: string | null;
   updatedAt: string;
 }
 
@@ -398,6 +400,74 @@ export interface TestOcrResponse {
   detail?: string;
   latencyMs?: number;
   message: string;
+}
+
+export type OcrModelDownloadPhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'loading'
+  | 'ready'
+  | 'error'
+  | 'unreachable';
+
+export interface OcrModelDownloadStatus {
+  reachable: boolean;
+  status: OcrModelDownloadPhase;
+  modelId: string;
+  repoId: string;
+  serviceUrl: string;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  currentFile: string;
+  filesCompleted: number;
+  filesTotal: number;
+  phaseFa: string;
+  cachedOnDisk: boolean;
+  loadedInMemory: boolean;
+  diskSizeBytes: number;
+  cudaAvailable: boolean;
+  cudaDeviceName: string | null;
+  packages?: {
+    docling: boolean;
+    torch: boolean;
+    huggingface_hub: boolean;
+  };
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface SetupStatusResponse {
+  setupCompleted: boolean;
+  setupCompletedAt: string | null;
+  defaultOcrEngine: OcrEngineMode;
+  defaultLocalOcrEngine: LocalOcrBackend;
+  ocrEngine: OcrEngineMode;
+  localOcrEngine: LocalOcrBackend;
+  needsOperatorBootstrap: boolean;
+  operatorConfigured: boolean;
+  envStatus: ServerEnvStatus;
+  settingsSummary?: {
+    localOcrUrl: string;
+    localOcrUseGpu: boolean;
+    localOcrKeyEnvVar: string;
+    provider: LlmProviderMode;
+    llmBaseUrl: string;
+    llmModel: string;
+    ocrModel: string;
+    apiKeyEnvVar: string;
+    azureDocEndpoint: string;
+    azureDocKeyEnvVar: string;
+    googleVisionEndpoint: string;
+    googleVisionKeyEnvVar: string;
+    skipBlurryPages: boolean;
+    minOcrQuality: number;
+    trisomyHighRiskCutoff: number;
+  };
 }
 
 export type SystemLogLevel = 'debug' | 'info' | 'warn' | 'error';

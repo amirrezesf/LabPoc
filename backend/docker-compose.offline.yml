@@ -1,0 +1,41 @@
+# Offline clinic override file.
+# Prevents Docker from attempting to pull images from Docker Hub when there is
+# no internet access. Always pair with docker-compose.yml:
+#   docker compose -p labpoc -f docker-compose.yml -f docker-compose.offline.yml up -d --no-build
+
+services:
+  postgres:
+    pull_policy: never
+
+  redis:
+    pull_policy: never
+
+  minio:
+    pull_policy: never
+
+  minio-init:
+    pull_policy: never
+
+  django-wsgi:
+    pull_policy: never
+    build: !reset null
+
+  daphne-asgi:
+    pull_policy: never
+    build: !reset null
+
+  celery-worker:
+    pull_policy: never
+    build: !reset null
+
+  celery-beat:
+    pull_policy: never
+    build: !reset null
+
+  ocr-service:
+    pull_policy: never
+    build: !reset null
+
+  nginx:
+    pull_policy: never
+    build: !reset null

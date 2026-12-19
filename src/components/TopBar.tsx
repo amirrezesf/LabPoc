@@ -29,6 +29,7 @@ export type AppScreen =
   | 'billing'
   | 'users'
   | 'settings'
+  | 'setup'
   | 'logs';
 
 interface TopBarProps {
@@ -71,6 +72,8 @@ function getDefaultTitle(screen: AppScreen): string {
       return 'کاربران و بیماران کلینیک';
     case 'settings':
       return 'تنظیمات مدل و پرامپت‌ها';
+    case 'setup':
+      return 'راه‌اندازی و دانلود مدل OCR';
     case 'logs':
       return 'لاگ‌ها و عیب‌یابی سیستم';
   }

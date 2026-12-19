@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Cloud,
   Cpu,
+  Download,
   Eye,
   FileCode2,
   Globe,
@@ -148,7 +149,11 @@ function renderProviderIcon(mode: LlmProviderMode) {
   }
 }
 
-export function AdminSettingsScreen() {
+export function AdminSettingsScreen({
+  onOpenSetupWizard,
+}: {
+  onOpenSetupWizard?: () => void;
+} = {}) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('ocr');
   const [promptTarget, setPromptTarget] = useState<PromptTarget>('general');
   const [showSchemaHint, setShowSchemaHint] = useState(false);
@@ -890,9 +895,20 @@ export function AdminSettingsScreen() {
                       سرویس FastAPI پایتون با خروجی Markdown ساختاریافته برای جداول و مقادیر آزمایشگاهی.
                     </p>
                   </div>
-                  <span className="shrink-0 self-start rounded-lg bg-teal-700/10 px-2.5 py-1 text-[11px] font-semibold text-teal-800 sm:self-auto" dir="ltr">
-                    Docling VLM · Markdown
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                    <span className="shrink-0 rounded-lg bg-teal-700/10 px-2.5 py-1 text-[11px] font-semibold text-teal-800" dir="ltr">
+                      Docling VLM · Markdown
+                    </span>
+                    {onOpenSetupWizard && (
+                      <Button
+                        variant="glass"
+                        icon={<Download className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />}
+                        onClick={onOpenSetupWizard}
+                      >
+                        مدیریت و دانلود مدل
+                      </Button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

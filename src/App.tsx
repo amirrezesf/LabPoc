@@ -11,6 +11,7 @@ import { OcrExtractionScreen } from './components/OcrExtractionScreen';
 import { OcrReviewScreen } from './components/OcrReviewScreen';
 import { ProcessingQueueScreen } from './components/ProcessingQueueScreen';
 import { ResultDetailScreen } from './components/ResultDetailScreen';
+import { SetupWizardScreen } from './components/SetupWizardScreen';
 import { SystemLogsScreen } from './components/SystemLogsScreen';
 import { type AppScreen, TopBar } from './components/TopBar';
 import { TrisomyPregnancyScreen } from './components/TrisomyPregnancyScreen';
@@ -22,6 +23,7 @@ import {
   type AnalysisJob,
   type AuthStatusResponse,
   type PaginatedJobsResponse,
+  type SetupStatusResponse,
   type TestCategory,
   type UserPublic,
 } from './types/lab';
@@ -49,6 +51,8 @@ export default function App() {
   });
   const [loadingAuthStatus, setLoadingAuthStatus] = useState(true);
   const [restoringSession, setRestoringSession] = useState(true);
+  const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
+  const [loadingSetupStatus, setLoadingSetupStatus] = useState(true);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
 
@@ -77,6 +81,27 @@ export default function App() {
     }
   }, []);
 
+  const loadSetupStatus = useCallback(async (tokenOverride?: string | null) => {
+    try {
+      const headers: Record<string, string> = {};
+      if (tokenOverride) {
+        headers.Authorization = `Bearer ${tokenOverride}`;
+      }
+      const res = await fetch('/api/setup/status/', {
+        credentials: 'include',
+        headers,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as SetupStatusResponse;
+        setSetupStatus(data);
+      }
+    } catch {
+      // Keep previous status on transient error
+    } finally {
+      setLoadingSetupStatus(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const initAuth = async () => {
@@ -89,6 +114,9 @@ export default function App() {
           setApiAuthToken(session.token);
           setAuthToken(session.token);
           setCurrentUser(session.user);
+          await loadSetupStatus(session.token);
+        } else if (active) {
+          await loadSetupStatus(null);
         }
       } finally {
         if (active) {
@@ -100,7 +128,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [loadAuthStatus]);
+  }, [loadAuthStatus, loadSetupStatus]);
 
   const clearSession = useCallback((showMessage = false) => {
     setApiAuthToken(null);
@@ -134,8 +162,9 @@ export default function App() {
       setAuthToken(token);
       setCurrentUser(user);
       setScreen('dashboard');
+      void loadSetupStatus(token);
     },
-    []
+    [loadSetupStatus]
   );
 
   const handleLogout = useCallback(async () => {
@@ -173,7 +202,7 @@ export default function App() {
     if (!currentUser) return;
     if (
       currentUser.role !== 'operator' &&
-      (screen === 'settings' || screen === 'users')
+      (screen === 'settings' || screen === 'users' || screen === 'setup' || screen === 'logs')
     ) {
       setScreen('dashboard');
     }
@@ -468,19 +497,80 @@ export default function App() {
 
       {/* Floating macOS Desktop Application Window */}
       <div className="mac-window-shell mx-auto flex h-full max-w-[1360px] flex-col overflow-hidden rounded-[26px] lg:flex-row print:h-auto print:overflow-visible">
-        {!currentUser ? (
+        {loadingAuthStatus || restoringSession || loadingSetupStatus ? (
           <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-[26px]">
-            {loadingAuthStatus || restoringSession ? (
-              <div className="flex flex-1 items-center justify-center p-8 text-sm font-medium text-slate-600">
-                در حال آماده‌سازی سامانه...
+            <div className="flex flex-1 items-center justify-center p-8 text-sm font-medium text-slate-600">
+              در حال آماده‌سازی سامانه...
+            </div>
+          </div>
+        ) : setupStatus && !setupStatus.setupCompleted ? (
+          <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-[26px]">
+            {currentUser && currentUser.role !== 'operator' ? (
+              <div className="mx-auto flex max-w-md flex-1 flex-col items-center justify-center px-6 py-12 text-center">
+                <h1 className="text-lg font-bold text-slate-900">
+                  سرور در حال راه‌اندازی است
+                </h1>
+                <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                  اپراتور کلینیک هنوز پیکربندی اولیه و آماده‌سازی مدل استخراج متن را تکمیل نکرده است. لطفاً دقایقی دیگر دوباره بررسی کنید.
+                </p>
+                <div className="mt-5 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void loadSetupStatus(authToken)}
+                    className="rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                  >
+                    بررسی مجدد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    خروج
+                  </button>
+                </div>
               </div>
             ) : (
-              <AuthScreen
+              <SetupWizardScreen
+                user={currentUser}
                 authStatus={authStatus}
-                onAuthenticated={handleAuthenticated}
-                onRefreshStatus={loadAuthStatus}
+                initialSetupStatus={setupStatus}
+                mode="onboarding"
+                onOperatorAuthenticated={async (token, nextUser) => {
+                  setApiAuthToken(token);
+                  setAuthToken(token);
+                  setCurrentUser(nextUser);
+                  await loadSetupStatus(token);
+                }}
+                onRefreshAuthStatus={loadAuthStatus}
+                onLogout={() => void handleLogout()}
+                onCompleted={(updatedSettings) => {
+                  setSetupStatus((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          setupCompleted: true,
+                          setupCompletedAt:
+                            updatedSettings.setupCompletedAt ??
+                            new Date().toISOString(),
+                          ocrEngine: updatedSettings.ocrEngine,
+                          localOcrEngine: updatedSettings.localOcrEngine,
+                        }
+                      : prev
+                  );
+                  setScreen('dashboard');
+                  void loadSetupStatus(authToken);
+                }}
               />
             )}
+          </div>
+        ) : !currentUser ? (
+          <div className="mac-main-canvas flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-[26px]">
+            <AuthScreen
+              authStatus={authStatus}
+              onAuthenticated={handleAuthenticated}
+              onRefreshStatus={loadAuthStatus}
+            />
           </div>
         ) : (
           <>
@@ -633,7 +723,35 @@ export default function App() {
                 )}
 
                 {screen === 'settings' && currentUser.role === 'operator' && (
-                  <AdminSettingsScreen />
+                  <AdminSettingsScreen
+                    onOpenSetupWizard={() => setScreen('setup')}
+                  />
+                )}
+
+                {screen === 'setup' && currentUser.role === 'operator' && (
+                  <SetupWizardScreen
+                    user={currentUser}
+                    initialSetupStatus={setupStatus}
+                    mode="reconfigure"
+                    onCancel={() => setScreen('settings')}
+                    onCompleted={(updatedSettings) => {
+                      setSetupStatus((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              setupCompleted: true,
+                              setupCompletedAt:
+                                updatedSettings.setupCompletedAt ??
+                                new Date().toISOString(),
+                              ocrEngine: updatedSettings.ocrEngine,
+                              localOcrEngine: updatedSettings.localOcrEngine,
+                            }
+                          : prev
+                      );
+                      setScreen('settings');
+                      void loadSetupStatus(authToken);
+                    }}
+                  />
                 )}
 
                 {screen === 'logs' && currentUser.role === 'operator' && (

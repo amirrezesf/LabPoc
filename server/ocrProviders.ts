@@ -1,6 +1,12 @@
 import fs from 'fs';
-import type { LlmSettings, OcrEngineMode, TestOcrResponse } from '../src/types/lab.ts';
-import { buildOpenAiEndpoint } from './settingsStore.ts';
+import type {
+  LlmSettings,
+  OcrEngineMode,
+  OcrModelDownloadPhase,
+  OcrModelDownloadStatus,
+  TestOcrResponse,
+} from '../src/types/lab.ts';
+import { buildOpenAiEndpoint, isSafeServiceHttpUrl } from './settingsStore.ts';
 
 export interface OcrPageOutput {
   isLabReport: boolean;
@@ -1213,6 +1219,281 @@ export async function testOcrConnection(
       detail: formatted.detail,
       message: formatted.message,
     };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ============================================================================
+ * 5. Local OCR Service Model Status & Download Helpers (Granite Docling V2)
+ * ============================================================================ */
+
+export function deriveOcrServiceBaseUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  return trimmed.replace(/\/(ocr|health|model\/status|model\/download)$/i, '');
+}
+
+function buildUnreachableModelStatus(
+  serviceUrl: string,
+  errorMessage: string
+): OcrModelDownloadStatus {
+  return {
+    reachable: false,
+    status: 'unreachable',
+    modelId: 'granite_docling_v2_500m',
+    repoId: 'ibm-granite/granite-docling-258M',
+    serviceUrl,
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    speedBps: 0,
+    etaSeconds: null,
+    currentFile: '',
+    filesCompleted: 0,
+    filesTotal: 0,
+    phaseFa: 'سرویس OCR محلی در دسترس نیست',
+    cachedOnDisk: false,
+    loadedInMemory: false,
+    diskSizeBytes: 0,
+    cudaAvailable: false,
+    cudaDeviceName: null,
+    error: errorMessage,
+    startedAt: null,
+    finishedAt: null,
+  };
+}
+
+function normalizeModelStatusPayload(
+  raw: Record<string, unknown>,
+  serviceUrl: string
+): OcrModelDownloadStatus {
+  const allowedPhases = new Set<OcrModelDownloadPhase>([
+    'idle',
+    'checking',
+    'downloading',
+    'loading',
+    'ready',
+    'error',
+    'unreachable',
+  ]);
+  const rawStatus = typeof raw.status === 'string' ? raw.status : 'idle';
+  const status: OcrModelDownloadPhase = allowedPhases.has(
+    rawStatus as OcrModelDownloadPhase
+  )
+    ? (rawStatus as OcrModelDownloadPhase)
+    : 'idle';
+  const cuda =
+    raw.cuda && typeof raw.cuda === 'object'
+      ? (raw.cuda as { torch?: unknown; device_name?: unknown })
+      : null;
+  const pkgs =
+    raw.packages && typeof raw.packages === 'object'
+      ? (raw.packages as {
+          docling?: unknown;
+          torch?: unknown;
+          huggingface_hub?: unknown;
+        })
+      : null;
+
+  return {
+    reachable: true,
+    status,
+    modelId:
+      typeof raw.model_id === 'string' && raw.model_id.trim()
+        ? raw.model_id
+        : 'granite_docling_v2_500m',
+    repoId:
+      typeof raw.repo_id === 'string' && raw.repo_id.trim()
+        ? raw.repo_id
+        : 'ibm-granite/granite-docling-258M',
+    serviceUrl,
+    progress:
+      typeof raw.progress === 'number' && Number.isFinite(raw.progress)
+        ? Math.max(0, Math.min(100, Math.round(raw.progress)))
+        : 0,
+    downloadedBytes:
+      typeof raw.downloaded_bytes === 'number' && Number.isFinite(raw.downloaded_bytes)
+        ? Math.max(0, Math.round(raw.downloaded_bytes))
+        : 0,
+    totalBytes:
+      typeof raw.total_bytes === 'number' && Number.isFinite(raw.total_bytes)
+        ? Math.max(0, Math.round(raw.total_bytes))
+        : 0,
+    speedBps:
+      typeof raw.speed_bps === 'number' && Number.isFinite(raw.speed_bps)
+        ? Math.max(0, Math.round(raw.speed_bps))
+        : 0,
+    etaSeconds:
+      typeof raw.eta_seconds === 'number' && Number.isFinite(raw.eta_seconds)
+        ? Math.max(0, Math.round(raw.eta_seconds))
+        : null,
+    currentFile: typeof raw.current_file === 'string' ? raw.current_file : '',
+    filesCompleted:
+      typeof raw.files_completed === 'number' && Number.isFinite(raw.files_completed)
+        ? Math.max(0, Math.round(raw.files_completed))
+        : 0,
+    filesTotal:
+      typeof raw.files_total === 'number' && Number.isFinite(raw.files_total)
+        ? Math.max(0, Math.round(raw.files_total))
+        : 0,
+    phaseFa:
+      typeof raw.phase_fa === 'string' && raw.phase_fa.trim()
+        ? raw.phase_fa
+        : 'آماده بررسی و دانلود مدل',
+    cachedOnDisk: Boolean(raw.cached_on_disk),
+    loadedInMemory: Boolean(raw.loaded_in_memory),
+    diskSizeBytes:
+      typeof raw.disk_size_bytes === 'number' && Number.isFinite(raw.disk_size_bytes)
+        ? Math.max(0, Math.round(raw.disk_size_bytes))
+        : 0,
+    cudaAvailable: Boolean(cuda?.torch),
+    cudaDeviceName:
+      typeof cuda?.device_name === 'string' ? cuda.device_name : null,
+    packages: pkgs
+      ? {
+          docling: Boolean(pkgs.docling),
+          torch: Boolean(pkgs.torch),
+          huggingface_hub: Boolean(pkgs.huggingface_hub),
+        }
+      : undefined,
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error : null,
+    startedAt: typeof raw.started_at === 'string' ? raw.started_at : null,
+    finishedAt: typeof raw.finished_at === 'string' ? raw.finished_at : null,
+  };
+}
+
+function buildLocalOcrHeaders(settings: LlmSettings): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const keyEnv = settings.localOcrKeyEnvVar?.trim();
+  const token = keyEnv ? process.env[keyEnv]?.trim() : undefined;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function fetchLocalOcrModelStatus(
+  settings: LlmSettings,
+  overrideUrl?: string
+): Promise<OcrModelDownloadStatus> {
+  const rawUrl = (overrideUrl || settings.localOcrUrl || '').trim();
+  if (!isSafeServiceHttpUrl(rawUrl)) {
+    return buildUnreachableModelStatus(
+      rawUrl,
+      'آدرس سرویس OCR محلی معتبر نیست. لطفاً نشانی HTTP/HTTPS مجاز وارد کنید.'
+    );
+  }
+  const baseUrl = deriveOcrServiceBaseUrl(rawUrl);
+  const statusUrl = `${baseUrl}/model/status`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch(statusUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: buildLocalOcrHeaders(settings),
+    });
+
+    if (res.status === 404) {
+      // Fallback for older ocr_service containers without /model/status
+      const healthRes = await fetch(`${baseUrl}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: buildLocalOcrHeaders(settings),
+      });
+      if (healthRes.ok) {
+        const healthData = (await healthRes.json().catch(() => ({}))) as {
+          cuda?: { torch?: boolean; device_name?: string | null };
+          model?: { status?: string; progress?: number; repo_id?: string; cached_on_disk?: boolean; loaded_in_memory?: boolean; disk_size_bytes?: number };
+        };
+        return {
+          ...buildUnreachableModelStatus(rawUrl, ''),
+          reachable: true,
+          status: healthData.model?.status === 'ready' ? 'ready' : 'idle',
+          progress: healthData.model?.progress ?? 0,
+          repoId: healthData.model?.repo_id || 'ibm-granite/granite-docling-258M',
+          cachedOnDisk: Boolean(healthData.model?.cached_on_disk),
+          loadedInMemory: Boolean(healthData.model?.loaded_in_memory),
+          diskSizeBytes: healthData.model?.disk_size_bytes ?? 0,
+          cudaAvailable: Boolean(healthData.cuda?.torch),
+          cudaDeviceName: healthData.cuda?.device_name ?? null,
+          phaseFa:
+            'سرویس OCR در دسترس است اما نسخه قدیمی فاقد اندپوینت دانلود مدل (/model/status) است. کانتینر ocr-service را بازسازی کنید.',
+          error: null,
+        };
+      }
+    }
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return buildUnreachableModelStatus(
+        rawUrl,
+        `سرویس OCR کد خطای ${res.status} برگرداند${errBody ? `: ${errBody.slice(0, 120)}` : '.'}`
+      );
+    }
+
+    const data = (await res.json()) as Record<string, unknown>;
+    return normalizeModelStatusPayload(data, rawUrl);
+  } catch (err) {
+    const formatted = formatOcrNetworkError(
+      err,
+      'Granite Docling V2 (OCR محلی)',
+      statusUrl
+    );
+    return buildUnreachableModelStatus(rawUrl, formatted.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function triggerLocalOcrModelDownload(
+  settings: LlmSettings,
+  options?: { overrideUrl?: string; warmup?: boolean; useGpu?: boolean }
+): Promise<OcrModelDownloadStatus> {
+  const rawUrl = (options?.overrideUrl || settings.localOcrUrl || '').trim();
+  if (!isSafeServiceHttpUrl(rawUrl)) {
+    return buildUnreachableModelStatus(
+      rawUrl,
+      'آدرس سرویس OCR محلی معتبر نیست. لطفاً نشانی HTTP/HTTPS مجاز وارد کنید.'
+    );
+  }
+  const baseUrl = deriveOcrServiceBaseUrl(rawUrl);
+  const downloadUrl = `${baseUrl}/model/download`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch(downloadUrl, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        ...buildLocalOcrHeaders(settings),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        warmup: options?.warmup ?? true,
+        use_gpu: options?.useGpu ?? settings.localOcrUseGpu,
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return buildUnreachableModelStatus(
+        rawUrl,
+        `شروع دانلود مدل با کد خطای ${res.status} ناموفق بود${errBody ? `: ${errBody.slice(0, 140)}` : '.'}`
+      );
+    }
+
+    const data = (await res.json()) as Record<string, unknown>;
+    return normalizeModelStatusPayload(data, rawUrl);
+  } catch (err) {
+    const formatted = formatOcrNetworkError(
+      err,
+      'Granite Docling V2 (OCR محلی)',
+      downloadUrl
+    );
+    return buildUnreachableModelStatus(rawUrl, formatted.message);
   } finally {
     clearTimeout(timer);
   }

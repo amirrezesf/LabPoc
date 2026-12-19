@@ -11,10 +11,13 @@ import urllib.error
 import urllib.request
 import uuid
 
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.http import HttpResponse
+from django.utils import timezone
 from PIL import Image, ImageDraw
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import (
@@ -79,6 +82,36 @@ def _normalize_username(raw: object) -> str:
 
 def _is_valid_http_url(value: str) -> bool:
     return bool(re.match(r"^https?://[a-zA-Z0-9._-]+(:\d+)?(/.*)?$", value or ""))
+
+
+_BLOCKED_METADATA_HOSTS = {
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "100.100.100.200",
+}
+
+
+def _is_safe_service_http_url(value: str) -> bool:
+    if not value or not _is_valid_http_url(value):
+        return False
+    try:
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in _BLOCKED_METADATA_HOSTS or host.startswith("169.254."):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _derive_ocr_service_base_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip().rstrip("/")
+    return re.sub(r"/(ocr|health|model/status|model/download)$", "", clean, flags=re.IGNORECASE)
 
 
 def _build_openai_endpoint(base_url: str, endpoint_path: str) -> str:
@@ -668,7 +701,8 @@ def _get_or_create_settings_config() -> LlmPromptConfig:
         name="default",
         defaults={
             "is_active": True,
-            "ocr_engine": LlmPromptConfig.OcrEngine.VISION_LLM,
+            "ocr_engine": LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR,
+            "local_ocr_engine": "granite_docling_v2_500m",
             "azure_doc_endpoint": os.getenv("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT", "").strip(),
             "local_ocr_url": os.getenv("LOCAL_OCR_URL", "http://ocr-service:8866/ocr").strip(),
             "provider": provider,
@@ -714,6 +748,8 @@ def _serialize_settings(cfg: LlmPromptConfig) -> dict:
         "generalPrompt": cfg.general_prompt,
         "trisomyPrompt": cfg.trisomy_prompt,
         "trisomyHighRiskCutoff": cfg.trisomy_high_risk_cutoff or 100,
+        "setupCompleted": bool(cfg.setup_completed),
+        "setupCompletedAt": cfg.setup_completed_at.isoformat() if cfg.setup_completed_at else None,
         "updatedAt": cfg.updated_at.isoformat(),
     }
 
@@ -742,6 +778,432 @@ def _settings_response_payload(cfg: LlmPromptConfig) -> dict:
         "defaultGeneralPrompt": DEFAULT_GENERAL_LAB_PROMPT,
         "defaultTrisomyPrompt": DEFAULT_TRISOMY_PROMPT,
     }
+
+
+def _build_unreachable_model_status(service_url: str, error_message: str) -> dict:
+    return {
+        "reachable": False,
+        "status": "unreachable",
+        "modelId": "granite_docling_v2_500m",
+        "repoId": "ibm-granite/granite-docling-258M",
+        "serviceUrl": service_url,
+        "progress": 0,
+        "downloadedBytes": 0,
+        "totalBytes": 0,
+        "speedBps": 0,
+        "etaSeconds": None,
+        "currentFile": "",
+        "filesCompleted": 0,
+        "filesTotal": 0,
+        "phaseFa": "سرویس OCR محلی در دسترس نیست",
+        "cachedOnDisk": False,
+        "loadedInMemory": False,
+        "diskSizeBytes": 0,
+        "cudaAvailable": False,
+        "cudaDeviceName": None,
+        "error": error_message,
+        "startedAt": None,
+        "finishedAt": None,
+    }
+
+
+def _normalize_model_status_payload(raw: dict, service_url: str) -> dict:
+    allowed = {"idle", "checking", "downloading", "loading", "ready", "error", "unreachable"}
+    st = str(raw.get("status") or "idle")
+    if st not in allowed:
+        st = "idle"
+    cuda = raw.get("cuda") if isinstance(raw.get("cuda"), dict) else {}
+    pkgs = raw.get("packages") if isinstance(raw.get("packages"), dict) else None
+    progress = raw.get("progress")
+    try:
+        progress_val = max(0, min(100, int(round(float(progress or 0)))))
+    except (TypeError, ValueError):
+        progress_val = 0
+
+    def _safe_int(key: str) -> int:
+        try:
+            return max(0, int(round(float(raw.get(key) or 0))))
+        except (TypeError, ValueError):
+            return 0
+
+    eta_raw = raw.get("eta_seconds")
+    eta_val = None
+    if isinstance(eta_raw, (int, float)):
+        eta_val = max(0, int(round(float(eta_raw))))
+
+    return {
+        "reachable": True,
+        "status": st,
+        "modelId": str(raw.get("model_id") or "granite_docling_v2_500m"),
+        "repoId": str(raw.get("repo_id") or "ibm-granite/granite-docling-258M"),
+        "serviceUrl": service_url,
+        "progress": progress_val,
+        "downloadedBytes": _safe_int("downloaded_bytes"),
+        "totalBytes": _safe_int("total_bytes"),
+        "speedBps": _safe_int("speed_bps"),
+        "etaSeconds": eta_val,
+        "currentFile": str(raw.get("current_file") or ""),
+        "filesCompleted": _safe_int("files_completed"),
+        "filesTotal": _safe_int("files_total"),
+        "phaseFa": str(raw.get("phase_fa") or "آماده بررسی و دانلود مدل"),
+        "cachedOnDisk": bool(raw.get("cached_on_disk")),
+        "loadedInMemory": bool(raw.get("loaded_in_memory")),
+        "diskSizeBytes": _safe_int("disk_size_bytes"),
+        "cudaAvailable": bool(cuda.get("torch")),
+        "cudaDeviceName": str(cuda["device_name"]) if cuda.get("device_name") else None,
+        "packages": (
+            {
+                "docling": bool(pkgs.get("docling")),
+                "torch": bool(pkgs.get("torch")),
+                "huggingface_hub": bool(pkgs.get("huggingface_hub")),
+            }
+            if pkgs is not None
+            else None
+        ),
+        "error": str(raw["error"]) if raw.get("error") else None,
+        "startedAt": str(raw["started_at"]) if raw.get("started_at") else None,
+        "finishedAt": str(raw["finished_at"]) if raw.get("finished_at") else None,
+    }
+
+
+def _apply_settings_patch(cfg: LlmPromptConfig, patch: dict) -> LlmPromptConfig:
+    ocr_engine = patch.get("ocrEngine", cfg.ocr_engine)
+    if ocr_engine in LlmPromptConfig.OcrEngine.values:
+        cfg.ocr_engine = ocr_engine
+
+    azure_endpoint = (
+        str(patch.get("azureDocEndpoint")).strip().rstrip("/")
+        if isinstance(patch.get("azureDocEndpoint"), str)
+        else cfg.azure_doc_endpoint
+    )
+    if (cfg.ocr_engine == LlmPromptConfig.OcrEngine.AZURE_DOC_INTEL or azure_endpoint) and (
+        not azure_endpoint or not _is_valid_http_url(azure_endpoint)
+    ):
+        raise ValueError(
+            "آدرس Endpoint سرویس Azure Document Intelligence باید معتبر باشد و با http:// یا https:// شروع شود."
+        )
+    cfg.azure_doc_endpoint = azure_endpoint
+
+    if patch.get("azureDocModelId") in ("prebuilt-layout", "prebuilt-read"):
+        cfg.azure_doc_model_id = patch["azureDocModelId"]
+    if isinstance(patch.get("azureDocApiVersion"), str) and patch["azureDocApiVersion"].strip():
+        cfg.azure_doc_api_version = patch["azureDocApiVersion"].strip()[:32]
+    if patch.get("azureDocOutputFormat") in ("markdown", "text"):
+        cfg.azure_doc_output_format = patch["azureDocOutputFormat"]
+    if isinstance(patch.get("azureDocLocale"), str):
+        cfg.azure_doc_locale = patch["azureDocLocale"].strip()[:32]
+    cfg.azure_doc_key_env_var = _validate_env_var_name(
+        patch.get("azureDocKeyEnvVar"),
+        cfg.azure_doc_key_env_var or "AZURE_DOCUMENT_INTELLIGENCE_KEY",
+        "Azure",
+    )
+
+    gv_endpoint = (
+        str(patch.get("googleVisionEndpoint")).strip()
+        if isinstance(patch.get("googleVisionEndpoint"), str)
+        else cfg.google_vision_endpoint
+    )
+    if not gv_endpoint or not _is_valid_http_url(gv_endpoint):
+        raise ValueError(
+            "آدرس Endpoint سرویس Google Cloud Vision باید معتبر باشد و با https:// شروع شود."
+        )
+    cfg.google_vision_endpoint = gv_endpoint
+    if patch.get("googleVisionFeature") in ("DOCUMENT_TEXT_DETECTION", "TEXT_DETECTION"):
+        cfg.google_vision_feature = patch["googleVisionFeature"]
+    if isinstance(patch.get("googleVisionLanguageHints"), str):
+        cfg.google_vision_language_hints = patch["googleVisionLanguageHints"].strip()[:64]
+    if isinstance(patch.get("googleVisionReconstructLines"), bool):
+        cfg.google_vision_reconstruct_lines = patch["googleVisionReconstructLines"]
+    cfg.google_vision_key_env_var = _validate_env_var_name(
+        patch.get("googleVisionKeyEnvVar"),
+        cfg.google_vision_key_env_var or "GOOGLE_CLOUD_VISION_API_KEY",
+        "Google Vision",
+    )
+
+    if patch.get("localOcrEngine") in ("granite_docling_v2_500m", "paddleocr", "easyocr"):
+        cfg.local_ocr_engine = "granite_docling_v2_500m"
+    local_url = (
+        str(patch.get("localOcrUrl")).strip()
+        if isinstance(patch.get("localOcrUrl"), str)
+        else cfg.local_ocr_url
+    )
+    if not local_url or not _is_safe_service_http_url(local_url):
+        raise ValueError(
+            "آدرس سرویس Granite Docling V2 (OCR محلی) باید معتبر باشد و با http:// یا https:// شروع شود."
+        )
+    cfg.local_ocr_url = local_url
+    if isinstance(patch.get("localOcrLanguages"), str) and patch["localOcrLanguages"].strip():
+        cfg.local_ocr_languages = patch["localOcrLanguages"].strip()[:64]
+    if isinstance(patch.get("localOcrUseTableStructure"), bool):
+        cfg.local_ocr_use_table_structure = patch["localOcrUseTableStructure"]
+    if isinstance(patch.get("localOcrReconstructLines"), bool):
+        cfg.local_ocr_reconstruct_lines = patch["localOcrReconstructLines"]
+    if isinstance(patch.get("localOcrUseGpu"), bool):
+        cfg.local_ocr_use_gpu = patch["localOcrUseGpu"]
+    cfg.local_ocr_key_env_var = _validate_env_var_name(
+        patch.get("localOcrKeyEnvVar"),
+        cfg.local_ocr_key_env_var or "LOCAL_OCR_API_KEY",
+        "OCR محلی",
+    )
+
+    if patch.get("provider") in LlmPromptConfig.Provider.values:
+        cfg.provider = patch["provider"]
+
+    base_url = (
+        str(patch.get("llmBaseUrl")).strip().rstrip("/")
+        if isinstance(patch.get("llmBaseUrl"), str)
+        else (cfg.base_url or getattr(settings, "LLM_BASE_URL", ""))
+    )
+    if not base_url or not _is_valid_http_url(base_url):
+        raise ValueError(
+            "آدرس سرور مدل (Base URL) باید معتبر باشد و با http:// یا https:// شروع شود."
+        )
+    cfg.base_url = base_url
+
+    if isinstance(patch.get("ocrModel"), str) and patch["ocrModel"].strip():
+        cfg.ocr_model = patch["ocrModel"].strip()[:128]
+    if isinstance(patch.get("llmModel"), str) and patch["llmModel"].strip():
+        cfg.model_name = patch["llmModel"].strip()[:128]
+
+    cfg.api_key_env_var = _validate_env_var_name(
+        patch.get("apiKeyEnvVar"),
+        cfg.api_key_env_var or "LLM_API_KEY",
+        "LLM",
+    )
+
+    if isinstance(patch.get("temperature"), (int, float)):
+        cfg.temperature = max(0.0, min(1.5, round(float(patch["temperature"]), 2)))
+    if isinstance(patch.get("timeoutSeconds"), (int, float)):
+        cfg.timeout_seconds = max(10, min(300, int(round(float(patch["timeoutSeconds"])))))
+    if isinstance(patch.get("skipBlurryPages"), bool):
+        cfg.skip_blurry_pages = patch["skipBlurryPages"]
+    if isinstance(patch.get("minOcrQuality"), (int, float)):
+        cfg.min_ocr_quality = max(0, min(90, int(round(float(patch["minOcrQuality"])))))
+
+    if isinstance(patch.get("generalPrompt"), str) and patch["generalPrompt"].strip():
+        cfg.general_prompt = patch["generalPrompt"]
+    if isinstance(patch.get("trisomyPrompt"), str) and patch["trisomyPrompt"].strip():
+        cfg.trisomy_prompt = patch["trisomyPrompt"]
+    if isinstance(patch.get("trisomyHighRiskCutoff"), (int, float)):
+        cfg.trisomy_high_risk_cutoff = max(
+            10, min(5000, int(round(float(patch["trisomyHighRiskCutoff"]))))
+        )
+    if isinstance(patch.get("setupCompleted"), bool):
+        cfg.setup_completed = patch["setupCompleted"]
+        if not cfg.setup_completed:
+            cfg.setup_completed_at = None
+        elif not cfg.setup_completed_at:
+            cfg.setup_completed_at = timezone.now()
+
+    return cfg
+
+
+@api_view(["GET"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.AllowAny])
+def setup_status(request):
+    cfg = _get_or_create_settings_config()
+    auth_info = get_auth_status_payload()
+    env_info = _get_env_status(cfg)
+    is_operator = (
+        request.user
+        and request.user.is_authenticated
+        and get_user_role(request.user) == UserProfile.Role.OPERATOR
+    )
+    payload = {
+        "setupCompleted": bool(cfg.setup_completed),
+        "setupCompletedAt": cfg.setup_completed_at.isoformat() if cfg.setup_completed_at else None,
+        "defaultOcrEngine": LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR,
+        "defaultLocalOcrEngine": "granite_docling_v2_500m",
+        "ocrEngine": cfg.ocr_engine,
+        "localOcrEngine": "granite_docling_v2_500m",
+        "needsOperatorBootstrap": auth_info["needsOperatorBootstrap"],
+        "operatorConfigured": auth_info["operatorConfigured"],
+        "envStatus": (
+            env_info
+            if is_operator
+            else {
+                "customEnvConfigured": env_info["customEnvConfigured"],
+                "activeEnvVarName": "",
+                "azureKeyConfigured": env_info["azureKeyConfigured"],
+                "azureEnvVarName": "",
+                "googleVisionKeyConfigured": env_info["googleVisionKeyConfigured"],
+                "googleVisionEnvVarName": "",
+                "localOcrKeyConfigured": env_info["localOcrKeyConfigured"],
+                "localOcrEnvVarName": "",
+            }
+        ),
+    }
+    if is_operator:
+        payload["settingsSummary"] = {
+            "localOcrUrl": cfg.local_ocr_url,
+            "localOcrUseGpu": cfg.local_ocr_use_gpu,
+            "localOcrKeyEnvVar": cfg.local_ocr_key_env_var,
+            "provider": cfg.provider,
+            "llmBaseUrl": cfg.base_url or getattr(settings, "LLM_BASE_URL", ""),
+            "llmModel": cfg.model_name,
+            "ocrModel": cfg.ocr_model or cfg.model_name,
+            "apiKeyEnvVar": cfg.api_key_env_var or "LLM_API_KEY",
+            "azureDocEndpoint": cfg.azure_doc_endpoint,
+            "azureDocKeyEnvVar": cfg.azure_doc_key_env_var,
+            "googleVisionEndpoint": cfg.google_vision_endpoint,
+            "googleVisionKeyEnvVar": cfg.google_vision_key_env_var,
+            "skipBlurryPages": cfg.skip_blurry_pages,
+            "minOcrQuality": cfg.min_ocr_quality,
+            "trisomyHighRiskCutoff": cfg.trisomy_high_risk_cutoff or 100,
+        }
+    return Response(payload)
+
+
+def _fetch_local_ocr_model_endpoint(
+    cfg: LlmPromptConfig,
+    path_suffix: str,
+    method: str = "GET",
+    override_url: str = "",
+    key_env_override: str = "",
+    body_dict: dict | None = None,
+) -> tuple[bool, dict]:
+    raw_url = (override_url or cfg.local_ocr_url or "").strip()
+    if not _is_safe_service_http_url(raw_url):
+        return False, _build_unreachable_model_status(
+            raw_url, "آدرس سرویس OCR محلی معتبر نیست."
+        )
+    base_url = _derive_ocr_service_base_url(raw_url)
+    target_url = f"{base_url}{path_suffix}"
+    key_env = (
+        key_env_override.strip().upper()
+        if key_env_override and ENV_VAR_RE.match(key_env_override.strip().upper())
+        else (cfg.local_ocr_key_env_var or "LOCAL_OCR_API_KEY")
+    )
+    headers = {}
+    token = os.getenv(key_env, "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data_bytes = None
+    if body_dict is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body_dict).encode("utf-8")
+
+    req = urllib.request.Request(target_url, data=data_bytes, headers=headers, method=method)
+    try:
+        with open_url(req, timeout=12) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw_text) if raw_text.strip() else {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        return True, _normalize_model_status_payload(parsed, raw_url)
+    except urllib.error.HTTPError as err:
+        err_body = ""
+        try:
+            err_body = err.read().decode("utf-8", errors="replace")[:140]
+        except Exception:
+            pass
+        return False, _build_unreachable_model_status(
+            raw_url,
+            f"سرویس OCR کد خطای {err.code} برگرداند{f': {err_body}' if err_body else '.'}",
+        )
+    except Exception as exc:
+        return False, _build_unreachable_model_status(
+            raw_url,
+            f"امکان برقراری ارتباط با سرویس OCR در {target_url} وجود نداشت ({exc}).",
+        )
+
+
+@api_view(["GET", "POST"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def setup_ocr_model_status(request):
+    cfg = _get_or_create_settings_config()
+    override_url = ""
+    key_env = ""
+    if request.method == "POST" and isinstance(request.data, dict):
+        override_url = str(request.data.get("localOcrUrl") or "").strip()
+        key_env = str(request.data.get("localOcrKeyEnvVar") or "").strip()
+    else:
+        override_url = str(request.query_params.get("localOcrUrl") or "").strip()
+        key_env = str(request.query_params.get("localOcrKeyEnvVar") or "").strip()
+    if override_url and not _is_safe_service_http_url(override_url):
+        return Response({"error": "آدرس سرویس OCR محلی معتبر نیست."}, status=status.HTTP_400_BAD_REQUEST)
+    _, payload = _fetch_local_ocr_model_endpoint(
+        cfg, "/model/status", method="GET", override_url=override_url, key_env_override=key_env
+    )
+    return Response(payload)
+
+
+@api_view(["POST"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def setup_ocr_model_download(request):
+    cfg = _get_or_create_settings_config()
+    body = request.data if isinstance(request.data, dict) else {}
+    override_url = str(body.get("localOcrUrl") or "").strip()
+    key_env = str(body.get("localOcrKeyEnvVar") or "").strip()
+    if override_url and not _is_safe_service_http_url(override_url):
+        return Response({"error": "آدرس سرویس OCR محلی معتبر نیست."}, status=status.HTTP_400_BAD_REQUEST)
+    warmup = body.get("warmup", True) is not False
+    use_gpu = body.get("useGpu") if isinstance(body.get("useGpu"), bool) else cfg.local_ocr_use_gpu
+    ok, payload = _fetch_local_ocr_model_endpoint(
+        cfg,
+        "/model/download",
+        method="POST",
+        override_url=override_url,
+        key_env_override=key_env,
+        body_dict={"warmup": warmup, "use_gpu": use_gpu},
+    )
+    record_system_log(
+        level="info" if ok else "warn",
+        source="ocr",
+        username=getattr(request.user, "username", None),
+        message=(
+            "درخواست دانلود مدل Granite Docling V2 (500M) ارسال شد."
+            if ok
+            else "درخواست دانلود مدل ناموفق بود: سرویس OCR در دسترس نیست."
+        ),
+        details={"serviceUrl": payload.get("serviceUrl"), "status": payload.get("status")},
+    )
+    return Response(
+        payload,
+        status=status.HTTP_202_ACCEPTED if ok else status.HTTP_502_BAD_GATEWAY,
+    )
+
+
+@api_view(["POST"])
+@authentication_classes([BearerTokenAuthentication])
+@permission_classes([permissions.IsAuthenticated, IsClinicOperator])
+def setup_complete(request):
+    cfg = _get_or_create_settings_config()
+    patch = request.data if isinstance(request.data, dict) else {}
+    try:
+        merged = dict(patch)
+        merged["ocrEngine"] = merged.get("ocrEngine") or LlmPromptConfig.OcrEngine.PADDLE_EASY_OCR
+        merged["localOcrEngine"] = "granite_docling_v2_500m"
+        merged["setupCompleted"] = True
+        cfg = _apply_settings_patch(cfg, merged)
+        cfg.setup_completed = True
+        cfg.setup_completed_at = timezone.now()
+        cfg.save()
+        record_system_log(
+            level="info",
+            source="settings",
+            username=getattr(request.user, "username", None),
+            message="راه‌اندازی اولیه سرور لب‌پاک با موفقیت تکمیل شد.",
+            details={
+                "ocrEngine": cfg.ocr_engine,
+                "provider": cfg.provider,
+                "llmModel": cfg.model_name,
+            },
+        )
+        return Response(
+            {
+                "ok": True,
+                "settings": _serialize_settings(cfg),
+                "envStatus": _get_env_status(cfg),
+                "setupCompleted": True,
+                "setupCompletedAt": cfg.setup_completed_at.isoformat() if cfg.setup_completed_at else None,
+            }
+        )
+    except ValueError as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(["GET", "PUT"])

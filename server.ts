@@ -36,17 +36,23 @@ import {
   querySystemLogs,
   recordSystemLog,
 } from './server/logStore.ts';
-import { testOcrConnection } from './server/ocrProviders.ts';
+import {
+  fetchLocalOcrModelStatus,
+  testOcrConnection,
+  triggerLocalOcrModelDownload,
+} from './server/ocrProviders.ts';
 import {
   runAiAnalysisPipeline,
   runAnalysisPipeline,
 } from './server/pipeline.ts';
 import {
   buildOpenAiEndpoint,
+  completeServerSetup,
   DEFAULT_GENERAL_PROMPT,
   DEFAULT_TRISOMY_PROMPT,
   getLlmSettings,
   getServerEnvStatus,
+  isSafeServiceHttpUrl,
   resetGeneralPrompt,
   resetTrisomyPrompt,
   updateLlmSettings,
@@ -1357,6 +1363,220 @@ async function startServer() {
       }
       broadcastQueueSnapshot();
       res.status(204).send();
+    }
+  );
+
+  // =========================================================================
+  // SERVER FIRST-RUN SETUP WIZARD ROUTES
+  // =========================================================================
+
+  app.get('/api/setup/status/', (req, res) => {
+    const settings = getLlmSettings();
+    const authStatus = getAuthStatus();
+    const envStatus = getServerEnvStatus(settings);
+
+    let isOperatorCaller = false;
+    const rawAuth = req.headers.authorization;
+    if (typeof rawAuth === 'string' && rawAuth.startsWith('Bearer ')) {
+      const authUser = verifyAuthToken(rawAuth.slice(7).trim());
+      if (authUser?.role === 'operator') {
+        isOperatorCaller = true;
+      }
+    }
+
+    res.json({
+      setupCompleted: Boolean(settings.setupCompleted),
+      setupCompletedAt: settings.setupCompletedAt ?? null,
+      defaultOcrEngine: 'paddle_easy_ocr',
+      defaultLocalOcrEngine: 'granite_docling_v2_500m',
+      ocrEngine: settings.ocrEngine,
+      localOcrEngine: settings.localOcrEngine,
+      needsOperatorBootstrap: authStatus.needsOperatorBootstrap,
+      operatorConfigured: authStatus.operatorConfigured,
+      envStatus: isOperatorCaller
+        ? envStatus
+        : {
+            customEnvConfigured: envStatus.customEnvConfigured,
+            activeEnvVarName: '',
+            azureKeyConfigured: envStatus.azureKeyConfigured,
+            azureEnvVarName: '',
+            googleVisionKeyConfigured: envStatus.googleVisionKeyConfigured,
+            googleVisionEnvVarName: '',
+            localOcrKeyConfigured: envStatus.localOcrKeyConfigured,
+            localOcrEnvVarName: '',
+          },
+      ...(isOperatorCaller
+        ? {
+            settingsSummary: {
+              localOcrUrl: settings.localOcrUrl,
+              localOcrUseGpu: settings.localOcrUseGpu,
+              localOcrKeyEnvVar: settings.localOcrKeyEnvVar,
+              provider: settings.provider,
+              llmBaseUrl: settings.llmBaseUrl,
+              llmModel: settings.llmModel,
+              ocrModel: settings.ocrModel,
+              apiKeyEnvVar: settings.apiKeyEnvVar,
+              azureDocEndpoint: settings.azureDocEndpoint,
+              azureDocKeyEnvVar: settings.azureDocKeyEnvVar,
+              googleVisionEndpoint: settings.googleVisionEndpoint,
+              googleVisionKeyEnvVar: settings.googleVisionKeyEnvVar,
+              skipBlurryPages: settings.skipBlurryPages,
+              minOcrQuality: settings.minOcrQuality,
+              trisomyHighRiskCutoff: settings.trisomyHighRiskCutoff,
+            },
+          }
+        : {}),
+    });
+  });
+
+  app.get(
+    '/api/setup/ocr-model/status/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const settings = getLlmSettings();
+      const rawOverride =
+        typeof req.query.localOcrUrl === 'string'
+          ? req.query.localOcrUrl.trim()
+          : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({
+          error: 'آدرس سرویس OCR محلی معتبر نیست.',
+        });
+        return;
+      }
+      const modelStatus = await fetchLocalOcrModelStatus(
+        settings,
+        rawOverride || undefined
+      );
+      res.json(modelStatus);
+    }
+  );
+
+  app.post(
+    '/api/setup/ocr-model/status/',
+    requireAuth,
+    requireOperator,
+    async (req, res) => {
+      const settings = getLlmSettings();
+      const body = (req.body || {}) as {
+        localOcrUrl?: string;
+        localOcrKeyEnvVar?: string;
+      };
+      const rawOverride =
+        typeof body.localOcrUrl === 'string' ? body.localOcrUrl.trim() : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({
+          error: 'آدرس سرویس OCR محلی معتبر نیست.',
+        });
+        return;
+      }
+      const merged: LlmSettings = {
+        ...settings,
+        ...(typeof body.localOcrKeyEnvVar === 'string' &&
+        /^[A-Z][A-Z0-9_]*$/.test(body.localOcrKeyEnvVar.trim().toUpperCase())
+          ? { localOcrKeyEnvVar: body.localOcrKeyEnvVar.trim().toUpperCase() }
+          : {}),
+      };
+      const modelStatus = await fetchLocalOcrModelStatus(
+        merged,
+        rawOverride || undefined
+      );
+      res.json(modelStatus);
+    }
+  );
+
+  app.post(
+    '/api/setup/ocr-model/download/',
+    requireAuth,
+    requireOperator,
+    async (req: AuthenticatedRequest, res) => {
+      const settings = getLlmSettings();
+      const body = (req.body || {}) as {
+        localOcrUrl?: string;
+        localOcrKeyEnvVar?: string;
+        warmup?: boolean;
+        useGpu?: boolean;
+      };
+      const rawOverride =
+        typeof body.localOcrUrl === 'string' ? body.localOcrUrl.trim() : '';
+      if (rawOverride && !isSafeServiceHttpUrl(rawOverride)) {
+        res.status(400).json({
+          error: 'آدرس سرویس OCR محلی معتبر نیست.',
+        });
+        return;
+      }
+      const merged: LlmSettings = {
+        ...settings,
+        ...(typeof body.localOcrKeyEnvVar === 'string' &&
+        /^[A-Z][A-Z0-9_]*$/.test(body.localOcrKeyEnvVar.trim().toUpperCase())
+          ? { localOcrKeyEnvVar: body.localOcrKeyEnvVar.trim().toUpperCase() }
+          : {}),
+      };
+      const result = await triggerLocalOcrModelDownload(merged, {
+        overrideUrl: rawOverride || undefined,
+        warmup: body.warmup !== false,
+        useGpu:
+          typeof body.useGpu === 'boolean' ? body.useGpu : settings.localOcrUseGpu,
+      });
+
+      recordSystemLog({
+        level: result.reachable ? 'info' : 'warn',
+        source: 'ocr',
+        username: req.authUser?.username,
+        message: result.reachable
+          ? 'درخواست دانلود مدل Granite Docling V2 (500M) ارسال شد.'
+          : 'درخواست دانلود مدل ناموفق بود: سرویس OCR در دسترس نیست.',
+        details: {
+          serviceUrl: result.serviceUrl,
+          status: result.status,
+          repoId: result.repoId,
+        },
+      });
+
+      res.status(result.reachable ? 202 : 502).json(result);
+    }
+  );
+
+  app.post(
+    '/api/setup/complete/',
+    requireAuth,
+    requireOperator,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const body = (req.body || {}) as Partial<LlmSettings>;
+        const updated = completeServerSetup({
+          ...body,
+          ocrEngine: body.ocrEngine || 'paddle_easy_ocr',
+          localOcrEngine: 'granite_docling_v2_500m',
+        });
+        recordSystemLog({
+          level: 'info',
+          source: 'settings',
+          username: req.authUser?.username,
+          message: 'راه‌اندازی اولیه سرور لب‌پاک با موفقیت تکمیل شد.',
+          details: {
+            ocrEngine: updated.ocrEngine,
+            localOcrEngine: updated.localOcrEngine,
+            provider: updated.provider,
+            llmModel: updated.llmModel,
+          },
+        });
+        res.json({
+          ok: true,
+          settings: updated,
+          envStatus: getServerEnvStatus(updated),
+          setupCompleted: true,
+          setupCompletedAt: updated.setupCompletedAt ?? null,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'تکمیل راه‌اندازی اولیه با خطا مواجه شد.',
+        });
+      }
     }
   );
 
