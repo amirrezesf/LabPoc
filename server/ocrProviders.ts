@@ -1284,7 +1284,7 @@ function normalizeModelStatusPayload(
     : 'idle';
   const cuda =
     raw.cuda && typeof raw.cuda === 'object'
-      ? (raw.cuda as { torch?: unknown; device_name?: unknown })
+      ? (raw.cuda as { torch?: unknown; device_name?: unknown; torch_variant?: unknown })
       : null;
   const pkgs =
     raw.packages && typeof raw.packages === 'object'
@@ -1349,6 +1349,10 @@ function normalizeModelStatusPayload(
     cudaAvailable: Boolean(cuda?.torch),
     cudaDeviceName:
       typeof cuda?.device_name === 'string' ? cuda.device_name : null,
+    torchVariant:
+      typeof cuda?.torch_variant === 'string' && cuda.torch_variant.trim()
+        ? cuda.torch_variant.trim()
+        : null,
     packages: pkgs
       ? {
           docling: Boolean(pkgs.docling),
@@ -1404,7 +1408,7 @@ export async function fetchLocalOcrModelStatus(
       });
       if (healthRes.ok) {
         const healthData = (await healthRes.json().catch(() => ({}))) as {
-          cuda?: { torch?: boolean; device_name?: string | null };
+          cuda?: { torch?: boolean; device_name?: string | null; torch_variant?: string | null };
           model?: { status?: string; progress?: number; repo_id?: string; cached_on_disk?: boolean; loaded_in_memory?: boolean; disk_size_bytes?: number };
         };
         return {
@@ -1418,6 +1422,7 @@ export async function fetchLocalOcrModelStatus(
           diskSizeBytes: healthData.model?.disk_size_bytes ?? 0,
           cudaAvailable: Boolean(healthData.cuda?.torch),
           cudaDeviceName: healthData.cuda?.device_name ?? null,
+          torchVariant: healthData.cuda?.torch_variant ?? null,
           phaseFa:
             'سرویس OCR در دسترس است اما نسخه قدیمی فاقد اندپوینت دانلود مدل (/model/status) است. کانتینر ocr-service را بازسازی کنید.',
           error: null,

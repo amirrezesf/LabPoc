@@ -27,6 +27,7 @@ SKIP_MODEL=0
 HF_CACHE_DIR=""
 TARGET_PLATFORM=""
 LICENSE_DIR="$ROOT_DIR/license"
+TORCH_VARIANT="${TORCH_VARIANT:-auto}"
 TEMP_ENV_CREATED=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --license-dir)
       LICENSE_DIR="$2"
+      shift 2
+      ;;
+    --torch)
+      TORCH_VARIANT="$2"
       shift 2
       ;;
     -h|--help)
@@ -91,11 +96,71 @@ if [[ ! -f "$BACKEND_DIR/.env" ]]; then
   TEMP_ENV_CREATED=1
 fi
 
+detect_usable_gpu() {
+  # Returns 0 (true) and prints GPU name if this machine has an NVIDIA GPU
+  # AND Docker is configured with an NVIDIA runtime/container toolkit.
+  GPU_DETECTED_NAME=""
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 1
+  fi
+  local smi_out
+  if ! smi_out="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | tr -d '\r')"; then
+    return 1
+  fi
+  if [[ -z "$smi_out" ]]; then
+    return 1
+  fi
+  local docker_runtimes
+  docker_runtimes="$(docker info --format '{{json .Runtimes}} {{.DefaultRuntime}}' 2>/dev/null || true)"
+  if [[ "$docker_runtimes" == *"nvidia"* ]] || command -v nvidia-container-runtime >/dev/null 2>&1 || command -v nvidia-ctk >/dev/null 2>&1; then
+    GPU_DETECTED_NAME="$smi_out"
+    return 0
+  fi
+  return 1
+}
+
+# Validate / select PyTorch wheel variant for OCR sub-step
+case "$TORCH_VARIANT" in
+  auto|cpu|cuda|cu118|cu121|cu124|cu126|cu128) ;;
+  *)
+    echo "Error: Invalid --torch value '$TORCH_VARIANT'. Use auto, cpu, cuda, cu118, cu121, cu124, cu126, or cu128." >&2
+    exit 1
+    ;;
+esac
+
 echo "==> Preparing bundle directory: $BUNDLE_DIR"
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/images" "$BUNDLE_DIR/models" "$BUNDLE_DIR/nginx"
 
 echo "==> Step 1/5: Building custom Docker images (backend, ocr-service, web)..."
+echo "    -> OCR sub-step: checking GPU support for PyTorch wheel selection..."
+if [[ "$TORCH_VARIANT" == "auto" ]]; then
+  if detect_usable_gpu; then
+    echo "       Usable NVIDIA GPU detected: $GPU_DETECTED_NAME"
+    if [[ -t 0 ]]; then
+      echo "       Choose PyTorch build for Granite Docling V2 OCR:"
+      echo "         1) CPU  (~200 MB, lightweight, works on any clinic PC) [default]"
+      echo "         2) GPU  (CUDA 12.4, ~2.5 GB, faster on NVIDIA GPU)"
+      read -r -p "       Selection [1/2]: " torch_choice || true
+      case "${torch_choice:-1}" in
+        2|gpu|GPU|cuda|CUDA) TORCH_VARIANT="cuda" ;;
+        *)                   TORCH_VARIANT="cpu" ;;
+      esac
+    else
+      echo "       Non-interactive shell detected; defaulting to lightweight CPU PyTorch."
+      TORCH_VARIANT="cpu"
+    fi
+  else
+    # No usable GPU on this machine — hide the GPU option entirely and use CPU.
+    echo "       No CUDA-capable GPU/runtime detected -> using CPU-only PyTorch (~200 MB)."
+    TORCH_VARIANT="cpu"
+  fi
+else
+  echo "       Using explicitly requested PyTorch variant: $TORCH_VARIANT"
+fi
+
+export TORCH_VARIANT
+echo "    -> Selected TORCH_VARIANT=$TORCH_VARIANT"
 docker compose -f "$BACKEND_DIR/docker-compose.yml" build
 
 echo "==> Step 2/5: Pulling base infrastructure images (postgres, redis, minio)..."
@@ -198,7 +263,9 @@ cp "$BACKEND_DIR/nginx/nginx.conf" "$BUNDLE_DIR/nginx/nginx.conf"
 cp "$BACKEND_DIR/.env.clinic.example" "$BUNDLE_DIR/.env.clinic.example"
 cp "$ROOT_DIR/scripts/install-offline.sh" "$BUNDLE_DIR/install-offline.sh"
 cp "$ROOT_DIR/scripts/install-offline.ps1" "$BUNDLE_DIR/install-offline.ps1"
-cp "$ROOT_DIR/DEPLOYMENT_OFFLINE.md" "$BUNDLE_DIR/DEPLOYMENT_OFFLINE.md"
+if [[ -f "$ROOT_DIR/DEPLOYMENT_OFFLINE.md" ]]; then
+  cp "$ROOT_DIR/DEPLOYMENT_OFFLINE.md" "$BUNDLE_DIR/DEPLOYMENT_OFFLINE.md"
+fi
 chmod +x "$BUNDLE_DIR/install-offline.sh"
 
 # SECURITY: Copy ONLY the signed public license artifacts (license.json + license.sig).

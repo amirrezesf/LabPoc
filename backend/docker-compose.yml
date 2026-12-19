@@ -140,7 +140,10 @@ services:
 
   ocr-service:
     image: labpoc-ocr-service:latest
-    build: ./ocr_service
+    build:
+      context: ./ocr_service
+      args:
+        TORCH_VARIANT: ${TORCH_VARIANT:-cpu}
     restart: unless-stopped
     ports:
       - "8866:8866"

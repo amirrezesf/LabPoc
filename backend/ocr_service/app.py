@@ -5,6 +5,8 @@ import os
 
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -116,6 +118,43 @@ def _torch_cuda_device_name() -> str | None:
     except Exception:
         pass
     return None
+
+
+def _resolve_torch_variant() -> str:
+    env_variant = os.getenv("TORCH_VARIANT", "").strip().lower()
+    if env_variant:
+        return env_variant
+    try:
+        import torch
+
+        cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
+        if cuda_ver:
+            return f"cu{str(cuda_ver).replace('.', '')}"
+        return "cpu"
+    except Exception:
+        return "unknown"
+
+
+def _detect_host_gpu() -> tuple[bool, str | None]:
+    """Detect whether an NVIDIA GPU is actually visible via nvidia-smi."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False, None
+    try:
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            first_line = (proc.stdout or "").strip().splitlines()
+            if first_line and first_line[0].strip():
+                return True, first_line[0].strip()
+    except Exception:
+        pass
+    return False, None
 
 
 def _resolve_device(use_gpu: bool) -> str:
@@ -240,6 +279,8 @@ def _get_model_status_snapshot() -> dict[str, Any]:
     hf_hub_ok = _is_installed("huggingface_hub")
     cuda_available = _torch_cuda_available()
     cuda_device_name = _torch_cuda_device_name()
+    hw_gpu_available, hw_gpu_name = _detect_host_gpu()
+    torch_variant = _resolve_torch_variant()
 
     with _DOWNLOAD_LOCK:
         snap = dict(_DOWNLOAD_STATE)
@@ -255,7 +296,9 @@ def _get_model_status_snapshot() -> dict[str, Any]:
     }
     snap["cuda"] = {
         "torch": cuda_available,
-        "device_name": cuda_device_name,
+        "hardware_available": hw_gpu_available or cuda_available,
+        "device_name": cuda_device_name or hw_gpu_name,
+        "torch_variant": torch_variant,
     }
 
     if snap["status"] == "idle" and (cached_on_disk or loaded_in_memory):
@@ -546,11 +589,8 @@ def health():
         MODEL_PRESET: ready,
         "docling": docling_ok,
     }
-    cuda = {
-        "torch": _torch_cuda_available(),
-        "device_name": _torch_cuda_device_name(),
-    }
     model_snap = _get_model_status_snapshot()
+    cuda = model_snap["cuda"]
     logger.info(
         "GET /health -> engines=%s cuda=%s model_status=%s",
         engines,

@@ -851,6 +851,7 @@ def _normalize_model_status_payload(raw: dict, service_url: str) -> dict:
         "diskSizeBytes": _safe_int("disk_size_bytes"),
         "cudaAvailable": bool(cuda.get("torch")),
         "cudaDeviceName": str(cuda["device_name"]) if cuda.get("device_name") else None,
+        "torchVariant": str(cuda["torch_variant"]) if cuda.get("torch_variant") else None,
         "packages": (
             {
                 "docling": bool(pkgs.get("docling")),

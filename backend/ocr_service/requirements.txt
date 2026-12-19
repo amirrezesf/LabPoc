@@ -5,7 +5,8 @@ pillow>=11.0
 numpy>=1.26
 docling[vlm]>=2.70.0
 transformers>=5.23.0
-torch>=2.5.0
-torchvision>=0.20.0
+# NOTE: torch and torchvision are installed in Dockerfile via ARG TORCH_VARIANT
+# (defaults to lightweight CPU wheels; pass TORCH_VARIANT=cuda for NVIDIA GPUs)
+# so pip never silently downloads the 2.5 GB CUDA bundle by default.
 accelerate>=1.0.0
 huggingface_hub>=0.28.0

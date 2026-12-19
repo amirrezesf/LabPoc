@@ -24,6 +24,8 @@ param(
     [string]$RepoId = $(if ($env:GRANITE_DOCLING_REPO_ID) { $env:GRANITE_DOCLING_REPO_ID } else { "ibm-granite/granite-docling-258M" }),
     [string]$Platform = "",
     [string]$LicenseDir = "",
+    [ValidateSet("auto", "cpu", "cuda", "cu118", "cu121", "cu124", "cu126", "cu128")]
+    [string]$Torch = $(if ($env:TORCH_VARIANT) { $env:TORCH_VARIANT } else { "auto" }),
     [Alias("h")][switch]$Help
 )
 
@@ -65,6 +67,34 @@ function Compress-ToGzip {
         finally { $outStream.Dispose() }
     }
     finally { $inStream.Dispose() }
+}
+
+function Test-UsableNvidiaGpu {
+    # Returns a hashtable @{ Available = [bool]; Name = [string] }
+    # True only when nvidia-smi reports an NVIDIA GPU AND Docker exposes an NVIDIA runtime.
+    $result = @{ Available = $false; Name = "" }
+    if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+        return $result
+    }
+    try {
+        $gpuName = (& nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
+        if (-not $gpuName -or $LASTEXITCODE -ne 0) {
+            return $result
+        }
+        $gpuName = $gpuName.Trim()
+        $dockerInfo = (& docker info --format '{{json .Runtimes}} {{.DefaultRuntime}}' 2>$null) -join " "
+        $hasRuntime = ($dockerInfo -match "nvidia") -or
+            (Get-Command nvidia-container-runtime -ErrorAction SilentlyContinue) -or
+            (Get-Command nvidia-ctk -ErrorAction SilentlyContinue)
+        if ($hasRuntime) {
+            $result.Available = $true
+            $result.Name = $gpuName
+        }
+    }
+    catch {
+        # Treat probe errors as no usable GPU
+    }
+    return $result
 }
 
 # --- Resolve paths (assumes this script lives in <repo>\scripts\) ---
@@ -111,6 +141,37 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $BundleDir "nginx") | Out-Null
 
     Write-Host "==> Step 1/5: Building custom Docker images (backend, ocr-service, web)..."
+    Write-Host "    -> OCR sub-step: checking GPU support for PyTorch wheel selection..."
+    $SelectedTorch = $Torch.ToLower()
+    if ($SelectedTorch -eq "auto") {
+        $gpuInfo = Test-UsableNvidiaGpu
+        if ($gpuInfo.Available) {
+            Write-Host "       Usable NVIDIA GPU detected: $($gpuInfo.Name)"
+            if ([Environment]::UserInteractive) {
+                Write-Host "       Choose PyTorch build for Granite Docling V2 OCR:"
+                Write-Host "         1) CPU  (~200 MB, lightweight, works on any clinic PC) [default]"
+                Write-Host "         2) GPU  (CUDA 12.4, ~2.5 GB, faster on NVIDIA GPU)"
+                $choice = Read-Host "       Selection [1/2]"
+                if ($choice -match '^(2|gpu|cuda)$') { $SelectedTorch = "cuda" }
+                else { $SelectedTorch = "cpu" }
+            }
+            else {
+                Write-Host "       Non-interactive shell detected; defaulting to lightweight CPU PyTorch."
+                $SelectedTorch = "cpu"
+            }
+        }
+        else {
+            # No usable GPU on this machine — hide the GPU option entirely and use CPU.
+            Write-Host "       No CUDA-capable GPU/runtime detected -> using CPU-only PyTorch (~200 MB)."
+            $SelectedTorch = "cpu"
+        }
+    }
+    else {
+        Write-Host "       Using explicitly requested PyTorch variant: $SelectedTorch"
+    }
+
+    $env:TORCH_VARIANT = $SelectedTorch
+    Write-Host "    -> Selected TORCH_VARIANT=$SelectedTorch"
     docker compose -f (Join-Path $BackendDir "docker-compose.yml") build
     Invoke-Checked "building docker images"
 
@@ -232,7 +293,10 @@ else:
     Copy-Item (Join-Path $BackendDir ".env.clinic.example") (Join-Path $BundleDir ".env.clinic.example")
     Copy-Item (Join-Path $RootDir "scripts\install-offline.sh") (Join-Path $BundleDir "install-offline.sh")
     Copy-Item (Join-Path $RootDir "scripts\install-offline.ps1") (Join-Path $BundleDir "install-offline.ps1")
-    Copy-Item (Join-Path $RootDir "DEPLOYMENT_OFFLINE.md") (Join-Path $BundleDir "DEPLOYMENT_OFFLINE.md")
+    $readmePath = Join-Path $RootDir "DEPLOYMENT_OFFLINE.md"
+    if (Test-Path $readmePath) {
+        Copy-Item $readmePath (Join-Path $BundleDir "DEPLOYMENT_OFFLINE.md")
+    }
     # Note: no chmod needed on Windows; install-offline.sh keeps its permissions when
     # extracted on the Linux/macOS clinic side.
 

@@ -431,6 +431,7 @@ export interface OcrModelDownloadStatus {
   diskSizeBytes: number;
   cudaAvailable: boolean;
   cudaDeviceName: string | null;
+  torchVariant?: string | null;
   packages?: {
     docling: boolean;
     torch: boolean;

@@ -225,7 +225,7 @@ export function SetupWizardScreen({
     initialSetupStatus?.settingsSummary?.localOcrUrl || 'http://localhost:8866/ocr'
   );
   const [localOcrUseGpu, setLocalOcrUseGpu] = useState(
-    initialSetupStatus?.settingsSummary?.localOcrUseGpu ?? true
+    initialSetupStatus?.settingsSummary?.localOcrUseGpu ?? false
   );
   const [localOcrKeyEnvVar, setLocalOcrKeyEnvVar] = useState(
     initialSetupStatus?.settingsSummary?.localOcrKeyEnvVar || 'LOCAL_OCR_API_KEY'
@@ -354,6 +354,9 @@ export function SetupWizardScreen({
           return null;
         }
         setModelStatus(data);
+        if (!data.cudaAvailable) {
+          setLocalOcrUseGpu(false);
+        }
         const prevPhase = prevModelPhaseRef.current;
         prevModelPhaseRef.current = data.status;
         if (
@@ -1178,21 +1181,48 @@ export function SetupWizardScreen({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-900/8 pt-3.5">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-900">
-                      استفاده از کارت گرافیک (CUDA / GPU)
+                {modelStatus?.cudaAvailable ? (
+                  <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-900/8 pt-3.5">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900">
+                        استفاده از کارت گرافیک (CUDA / GPU)
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        شتاب‌دهنده شناسایی‌شده:{' '}
+                        <span dir="ltr" className="font-mono text-slate-700">
+                          {modelStatus.cudaDeviceName || 'CUDA'}
+                        </span>
+                        {modelStatus.torchVariant ? (
+                          <>
+                            {' '}· نسخه PyTorch:{' '}
+                            <span dir="ltr" className="font-mono text-slate-700">
+                              {modelStatus.torchVariant}
+                            </span>
+                          </>
+                        ) : null}
+                      </p>
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      در صورت نبود GPU روی سرور به‌صورت خودکار روی CPU اجرا می‌شود.
-                    </p>
+                    <Switch
+                      aria-label="استفاده از GPU برای مدل Granite Docling V2"
+                      checked={localOcrUseGpu}
+                      onCheckedChange={setLocalOcrUseGpu}
+                    />
                   </div>
-                  <Switch
-                    aria-label="استفاده از GPU برای مدل Granite Docling V2"
-                    checked={localOcrUseGpu}
-                    onCheckedChange={setLocalOcrUseGpu}
-                  />
-                </div>
+                ) : (
+                  modelStatus?.reachable && (
+                    <div className="border-t border-slate-900/8 pt-3 text-[11px] text-slate-500">
+                      حالت اجرا: پردازنده مرکزی (CPU)
+                      {modelStatus.torchVariant ? (
+                        <>
+                          {' '}· نسخه PyTorch:{' '}
+                          <span dir="ltr" className="font-mono text-slate-700">
+                            {modelStatus.torchVariant}
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                  )
+                )}
 
                 {/* Download Screen with Progress Bar */}
                 <div className="rounded-xl border border-slate-900/10 bg-slate-50/90 p-4 sm:p-5">
