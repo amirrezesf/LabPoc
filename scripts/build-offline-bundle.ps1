@@ -222,9 +222,17 @@ try {
         }
         else {
             $existingVol = $null
+            $prevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $allVolumes = @(docker volume ls --format "{{.Name}}" 2>$null | ForEach-Object { $_.Trim() })
+                if ($LASTEXITCODE -ne 0) { $allVolumes = @() }
+            }
+            finally {
+                $ErrorActionPreference = $prevErrorAction
+            }
             foreach ($candidate in @("labpoc_hf_cache", "backend_hf_cache")) {
-                docker volume inspect $candidate *> $null
-                if ($LASTEXITCODE -eq 0) { $existingVol = $candidate; break }
+                if ($allVolumes -contains $candidate) { $existingVol = $candidate; break }
             }
 
             $cacheVol = if ($existingVol) { $existingVol } else { "labpoc_hf_cache" }
