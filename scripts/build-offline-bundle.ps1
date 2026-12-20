@@ -10,7 +10,7 @@ air-gapped clinic machine via USB drive.
 
 Usage:
   .\scripts\build-offline-bundle.ps1
-  .\scripts\build-offline-bundle.ps1 -SkipModel
+  .\scripts\build-offline-bundle.ps1 -IncludeModel
   .\scripts\build-offline-bundle.ps1 -HfCacheDir "$env:USERPROFILE\.cache\huggingface"
   .\scripts\build-offline-bundle.ps1 -Platform linux/amd64
   .\scripts\build-offline-bundle.ps1 -LicenseDir .\license
@@ -19,6 +19,7 @@ Usage:
 
 [CmdletBinding()]
 param(
+    [switch]$IncludeModel,
     [switch]$SkipModel,
     [string]$HfCacheDir = "",
     [string]$RepoId = $(if ($env:GRANITE_DOCLING_REPO_ID) { $env:GRANITE_DOCLING_REPO_ID } else { "ibm-granite/granite-docling-258M" }),
@@ -200,8 +201,10 @@ try {
     Remove-Item $imagesTar -Force
     Write-Host "    Saved: $(Format-FileSize (Get-Item $imagesTarGz).Length)"
 
-    if ($SkipModel) {
-        Write-Host "==> Step 4/5: Skipping OCR model weights (-SkipModel)."
+    $bundleModel = ($IncludeModel -or [bool]$HfCacheDir) -and -not $SkipModel
+    if (-not $bundleModel) {
+        Write-Host "==> Step 4/5: Skipping OCR model weights (will be downloaded in Setup Wizard Step 3)."
+        Write-Host "    Tip: pass -IncludeModel or -HfCacheDir to pre-bundle weights for air-gapped machines."
     }
     else {
         Write-Host "==> Step 4/5: Packaging Granite Docling V2 weights ($RepoId) into models\hf_cache.tar.gz..."
@@ -275,12 +278,12 @@ else:
     print(f"[bundle] Download complete for {repo_id}.")
 '@
 
-            docker run --rm `
+            ($pythonScript -replace "`r`n", "`n") | docker run -i --rm `
                 -v "${cacheVol}:/app/.cache/huggingface" `
                 -e "HF_HOME=/app/.cache/huggingface" `
                 -e "REPO_ID=$RepoId" `
                 labpoc-ocr-service:latest `
-                python -c $pythonScript
+                python -
             Invoke-Checked "downloading/checking HF cache weights"
 
             Write-Host "    Archiving volume '$cacheVol' into models\hf_cache.tar.gz..."

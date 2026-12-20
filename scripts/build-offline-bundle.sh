@@ -11,7 +11,7 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/build-offline-bundle.sh
-#   ./scripts/build-offline-bundle.sh --skip-model
+#   ./scripts/build-offline-bundle.sh --include-model
 #   ./scripts/build-offline-bundle.sh --hf-cache-dir ~/.cache/huggingface
 #   ./scripts/build-offline-bundle.sh --platform linux/amd64
 # ==============================================================================
@@ -23,6 +23,7 @@ BUNDLE_NAME="labpoc-offline"
 BUNDLE_DIR="$OUT_ROOT/$BUNDLE_NAME"
 
 REPO_ID="${GRANITE_DOCLING_REPO_ID:-ibm-granite/granite-docling-258M}"
+INCLUDE_MODEL=0
 SKIP_MODEL=0
 HF_CACHE_DIR=""
 TARGET_PLATFORM=""
@@ -32,6 +33,10 @@ TEMP_ENV_CREATED=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --include-model)
+      INCLUDE_MODEL=1
+      shift
+      ;;
     --skip-model)
       SKIP_MODEL=1
       shift
@@ -183,8 +188,14 @@ echo "==> Step 3/5: Exporting Docker images to images/labpoc-images.tar.gz..."
 docker save "${IMAGES[@]}" | gzip -1 > "$BUNDLE_DIR/images/labpoc-images.tar.gz"
 echo "    Saved: $(du -h "$BUNDLE_DIR/images/labpoc-images.tar.gz" | awk '{print $1}')"
 
-if [[ "$SKIP_MODEL" -eq 1 ]]; then
-  echo "==> Step 4/5: Skipping OCR model weights (--skip-model)."
+BUNDLE_MODEL=0
+if [[ ( "$INCLUDE_MODEL" -eq 1 || -n "$HF_CACHE_DIR" ) && "$SKIP_MODEL" -eq 0 ]]; then
+  BUNDLE_MODEL=1
+fi
+
+if [[ "$BUNDLE_MODEL" -eq 0 ]]; then
+  echo "==> Step 4/5: Skipping OCR model weights (will be downloaded in Setup Wizard Step 3)."
+  echo "    Tip: pass --include-model or --hf-cache-dir to pre-bundle weights for air-gapped machines."
 else
   echo "==> Step 4/5: Packaging Granite Docling V2 weights ($REPO_ID) into models/hf_cache.tar.gz..."
   if [[ -n "$HF_CACHE_DIR" ]]; then
