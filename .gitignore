@@ -18,6 +18,7 @@ venv/
 # Environment variables
 .env*
 !.env.example
+!.env.clinic.example
 
 # Databases
 *.sqlite3

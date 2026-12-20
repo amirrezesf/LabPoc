@@ -95,9 +95,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+ENV_TEMPLATE="$BACKEND_DIR/.env.clinic.example"
+if [[ ! -f "$ENV_TEMPLATE" ]]; then
+  if [[ -f "$BACKEND_DIR/.env.example" ]]; then
+    echo "Warning: backend/.env.clinic.example not found; falling back to backend/.env.example." >&2
+    ENV_TEMPLATE="$BACKEND_DIR/.env.example"
+  else
+    echo "Error: Neither backend/.env.clinic.example nor backend/.env.example was found." >&2
+    exit 1
+  fi
+fi
+
 if [[ ! -f "$BACKEND_DIR/.env" ]]; then
-  echo "==> backend/.env not found; creating temporary copy from .env.clinic.example for build parsing"
-  cp "$BACKEND_DIR/.env.clinic.example" "$BACKEND_DIR/.env"
+  echo "==> backend/.env not found; creating temporary copy from $(basename "$ENV_TEMPLATE") for build parsing"
+  cp "$ENV_TEMPLATE" "$BACKEND_DIR/.env"
   TEMP_ENV_CREATED=1
 fi
 
@@ -271,7 +282,7 @@ echo "==> Step 5/5: Copying compose files, license, env template, installers, an
 cp "$BACKEND_DIR/docker-compose.yml" "$BUNDLE_DIR/docker-compose.yml"
 cp "$BACKEND_DIR/docker-compose.offline.yml" "$BUNDLE_DIR/docker-compose.offline.yml"
 cp "$BACKEND_DIR/nginx/nginx.conf" "$BUNDLE_DIR/nginx/nginx.conf"
-cp "$BACKEND_DIR/.env.clinic.example" "$BUNDLE_DIR/.env.clinic.example"
+cp "$ENV_TEMPLATE" "$BUNDLE_DIR/.env.clinic.example"
 cp "$ROOT_DIR/scripts/install-offline.sh" "$BUNDLE_DIR/install-offline.sh"
 cp "$ROOT_DIR/scripts/install-offline.ps1" "$BUNDLE_DIR/install-offline.ps1"
 if [[ -f "$ROOT_DIR/DEPLOYMENT_OFFLINE.md" ]]; then

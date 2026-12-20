@@ -126,11 +126,23 @@ if ($Platform) {
 }
 
 # --- Temp .env for docker compose build parsing (docker compose reads env_file: .env even during build) ---
+$envTemplate = Join-Path $BackendDir ".env.clinic.example"
+if (-not (Test-Path $envTemplate)) {
+    $envFallback = Join-Path $BackendDir ".env.example"
+    if (Test-Path $envFallback) {
+        Write-Warning "backend\.env.clinic.example not found; falling back to backend\.env.example."
+        $envTemplate = $envFallback
+    }
+    else {
+        Write-Error "Error: Neither backend\.env.clinic.example nor backend\.env.example was found."
+        exit 1
+    }
+}
 $backendEnv = Join-Path $BackendDir ".env"
 $tempEnvCreated = $false
 if (-not (Test-Path $backendEnv)) {
-    Write-Host "==> backend\.env not found; creating temporary copy from .env.clinic.example for build parsing"
-    Copy-Item (Join-Path $BackendDir ".env.clinic.example") $backendEnv
+    Write-Host "==> backend\.env not found; creating temporary copy from $(Split-Path -Leaf $envTemplate) for build parsing"
+    Copy-Item $envTemplate $backendEnv
     $tempEnvCreated = $true
 }
 
@@ -301,7 +313,7 @@ else:
     Copy-Item (Join-Path $BackendDir "docker-compose.yml") (Join-Path $BundleDir "docker-compose.yml")
     Copy-Item (Join-Path $BackendDir "docker-compose.offline.yml") (Join-Path $BundleDir "docker-compose.offline.yml")
     Copy-Item (Join-Path $BackendDir "nginx\nginx.conf") (Join-Path $BundleDir "nginx\nginx.conf")
-    Copy-Item (Join-Path $BackendDir ".env.clinic.example") (Join-Path $BundleDir ".env.clinic.example")
+    Copy-Item $envTemplate (Join-Path $BundleDir ".env.clinic.example")
     Copy-Item (Join-Path $RootDir "scripts\install-offline.sh") (Join-Path $BundleDir "install-offline.sh")
     Copy-Item (Join-Path $RootDir "scripts\install-offline.ps1") (Join-Path $BundleDir "install-offline.ps1")
     $readmePath = Join-Path $RootDir "DEPLOYMENT_OFFLINE.md"
