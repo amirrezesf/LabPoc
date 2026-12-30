@@ -1,3 +1,4 @@
+<img src="./banner.png" alt="Banner"/>
 <div align="center">
 
 # 🧪 LabPoc — لب‌پاک
