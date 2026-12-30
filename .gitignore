@@ -43,3 +43,6 @@ Thumbs.db
 license-keys/
 license-out/
 *.pem
+
+dist-offline/
+license/

@@ -30,12 +30,12 @@ logger = logging.getLogger("labpoc.licensing")
 #   python tools/generate_license.py --keygen
 # Keep ONLY the PUBLIC key here. NEVER commit or ship the private key.
 PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
-PASTE_YOUR_ED25519_PUBLIC_KEY_HERE
+MCowBQYDK2VwAyEArL1y8uIaSpXwWk/331liRySwGCAZFg6HcGP55VjBeOY=
 -----END PUBLIC KEY-----"""
 
 # Optional raw JSON URL (e.g. https://raw.githubusercontent.com/<user>/<repo>/main/licenses.json).
 # Left blank by default. Overridden by env var LABPOC_LICENSE_REMOTE_URL if set.
-DEFAULT_REMOTE_URL = ""
+DEFAULT_REMOTE_URL = "https://gist.github.com/amirrezesf/135c88971849fc779ab509839c505efe"
 
 REMOTE_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
 LOCAL_CHECK_CACHE_TTL_SECONDS = 5 * 60  # 5 minutes
